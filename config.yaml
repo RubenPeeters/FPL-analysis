@@ -1,0 +1,22 @@
+# FPL AI Squad Selector Configuration
+
+optimizer:
+  horizon: 5          # Gameweeks to look ahead
+  decay: 0.95         # Discount factor for future points
+  transfer_cost: 4    # Points deducted per extra transfer
+  max_free_transfers: 5  # FT cap (24/25 rules)
+
+scraper:
+  rate_limit: 0.5     # Seconds between API calls
+  max_retries: 3      # Retry attempts on failure
+  backoff_factor: 2   # Exponential backoff multiplier
+  data_dir: data      # Where to save scraped data
+
+squad:
+  size: 15
+  composition:
+    GKP: 2
+    DEF: 5
+    MID: 5
+    FWD: 3
+  max_per_team: 3

@@ -1,0 +1,32 @@
+# Your current FPL squad
+# Find element_id values by running: fpl scrape && looking at data/players.csv
+# purchase_price is OPTIONAL — if omitted, current price is used (assumes no profit on sale)
+# Prices are in £0.1m units (e.g., 130 = £13.0m)
+
+bank: 15              # Money in the bank (£0.1m units)
+ft_balance: 2         # Free transfers available
+
+players:
+  # Goalkeepers (2)
+  - element_id: 328   # e.g., Raya
+    purchase_price: 55 # optional: include if you know it
+  - element_id: 390   # e.g., Flekken
+
+  # Defenders (5)
+  - element_id: 352   # e.g., Saliba
+  - element_id: 285   # e.g., Alexander-Arnold
+  - element_id: 14    # e.g., Gabriel
+  - element_id: 508   # e.g., Pedro Porro
+  - element_id: 234   # e.g., Lewis
+
+  # Midfielders (5)
+  - element_id: 351   # e.g., Saka
+  - element_id: 427   # e.g., Palmer
+  - element_id: 283   # e.g., Salah
+  - element_id: 547   # e.g., Mbeumo
+  - element_id: 33    # e.g., Rogers
+
+  # Forwards (3)
+  - element_id: 355   # e.g., Haaland
+  - element_id: 318   # e.g., Isak
+  - element_id: 195   # e.g., Solanke

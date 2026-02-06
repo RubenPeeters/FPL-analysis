@@ -13,6 +13,9 @@ squad.yaml
 # Claude
 .claude/
 
+# Task tracking
+tasks/
+
 # Python
 __pycache__/
 *.pyc

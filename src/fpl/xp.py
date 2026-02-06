@@ -58,23 +58,29 @@ class HeuristicPredictor(BasePredictor):
         weights = list(range(n, 0, -1))
         return sum(p * w for p, w in zip(points, weights)) / sum(weights)
 
-    def _get_fixture_difficulty(
-        self, element_id: int, team: int, fixtures_df: pd.DataFrame, gameweek: int,
-    ) -> int:
-        """Look up fixture difficulty for a player's team in a given gameweek."""
+    def _get_fixture_difficulties(
+        self, team: int, fixtures_df: pd.DataFrame, gameweek: int,
+    ) -> list[int]:
+        """Return all fixture difficulties for a team in a given gameweek.
+
+        Handles double gameweeks by returning multiple difficulties.
+        """
         gw_fixtures = fixtures_df[fixtures_df["event"] == gameweek]
 
-        # Check if team plays at home or away
         home = gw_fixtures[gw_fixtures["team_h"] == team]
-        if not home.empty:
-            return int(home.iloc[0].get("team_h_difficulty", 3))
-
         away = gw_fixtures[gw_fixtures["team_a"] == team]
-        if not away.empty:
-            return int(away.iloc[0].get("team_a_difficulty", 3))
 
-        # No fixture (blank gameweek)
-        return 0
+        diffs = []
+        if not home.empty:
+            diffs.extend(
+                int(d) if pd.notna(d) else 3 for d in home["team_h_difficulty"].tolist()
+            )
+        if not away.empty:
+            diffs.extend(
+                int(d) if pd.notna(d) else 3 for d in away["team_a_difficulty"].tolist()
+            )
+
+        return diffs
 
     def predict(
         self,
@@ -124,14 +130,16 @@ class HeuristicPredictor(BasePredictor):
             base_xps[pid] = base_xp
 
             for gw in range(gameweek, gameweek + horizon):
-                diff = self._get_fixture_difficulty(pid, team, fixtures_df, gw)
+                diffs = self._get_fixture_difficulties(team, fixtures_df, gw)
 
-                if diff == 0:
+                if not diffs:
                     xp = 0.0
                     n_blanks += 1
                 else:
-                    multiplier = DIFFICULTY_MULTIPLIER.get(diff, 1.0)
-                    xp = base_xp * multiplier * cop
+                    xp = 0.0
+                    for diff in diffs:
+                        multiplier = DIFFICULTY_MULTIPLIER.get(diff, 1.0)
+                        xp += base_xp * multiplier * cop
 
                 rows.append({
                     "element_id": pid,

@@ -2,7 +2,9 @@
 data/
 
 # User config (contains personal squad)
-squad.yaml
+*.yaml
+!squad.yaml.example
+!config.yaml
 
 # Environment / secrets
 .env

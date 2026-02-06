@@ -124,3 +124,172 @@ def test_solver_respects_composition():
         for pid in week["squad"]:
             counts[pos_map[pid]] += 1
         assert counts == {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}, f"GW{week['gameweek']}: {counts}"
+
+
+def _make_xp_df(players_df, gw, horizon, xp_overrides=None):
+    """Helper: uniform xP=4.0 with optional per-player overrides."""
+    overrides = xp_overrides or {}
+    rows = []
+    for _, p in players_df.iterrows():
+        pid = p["element_id"]
+        for w in range(gw, gw + horizon):
+            rows.append({
+                "element_id": pid,
+                "event_id": w,
+                "xp": overrides.get(pid, 4.0),
+            })
+    return pd.DataFrame(rows)
+
+
+def test_solver_respects_team_limit():
+    """Solver must pick at most 3 players from the same team."""
+    pos_code = {"GKP": 1, "DEF": 2, "MID": 3, "FWD": 4}
+    players = []
+    pid = 1
+
+    # GKP: 3 players on teams 1-3
+    for i in range(3):
+        players.append({
+            "element_id": pid, "code": pid, "web_name": f"GKP_{i}",
+            "element_type": 1, "position": "GKP", "team_code": pid,
+            "team": pid, "cost": 5.0, "now_cost": 50,
+            "chance_of_playing": 1.0, "points_per_game": "4.0",
+            "form": "4.0", "total_points": 40, "minutes": 900,
+            "selected_by_percent": "10.0",
+        })
+        pid += 1
+
+    # DEF: 7 players on teams 4-10
+    for i in range(7):
+        players.append({
+            "element_id": pid, "code": pid, "web_name": f"DEF_{i}",
+            "element_type": 2, "position": "DEF", "team_code": pid,
+            "team": pid, "cost": 5.0, "now_cost": 50,
+            "chance_of_playing": 1.0, "points_per_game": "4.0",
+            "form": "4.0", "total_points": 40, "minutes": 900,
+            "selected_by_percent": "10.0",
+        })
+        pid += 1
+
+    # MID: 5 on team 99 (high xP), 2 on unique teams (low xP)
+    team99_mids = []
+    for i in range(5):
+        players.append({
+            "element_id": pid, "code": pid, "web_name": f"MID_t99_{i}",
+            "element_type": 3, "position": "MID", "team_code": 99,
+            "team": 99, "cost": 5.0, "now_cost": 50,
+            "chance_of_playing": 1.0, "points_per_game": "4.0",
+            "form": "4.0", "total_points": 40, "minutes": 900,
+            "selected_by_percent": "10.0",
+        })
+        team99_mids.append(pid)
+        pid += 1
+    for i in range(2):
+        players.append({
+            "element_id": pid, "code": pid, "web_name": f"MID_other_{i}",
+            "element_type": 3, "position": "MID", "team_code": pid,
+            "team": pid, "cost": 5.0, "now_cost": 50,
+            "chance_of_playing": 1.0, "points_per_game": "4.0",
+            "form": "4.0", "total_points": 40, "minutes": 900,
+            "selected_by_percent": "10.0",
+        })
+        pid += 1
+
+    # FWD: 5 on unique teams
+    for i in range(5):
+        players.append({
+            "element_id": pid, "code": pid, "web_name": f"FWD_{i}",
+            "element_type": 4, "position": "FWD", "team_code": pid,
+            "team": pid, "cost": 5.0, "now_cost": 50,
+            "chance_of_playing": 1.0, "points_per_game": "4.0",
+            "form": "4.0", "total_points": 40, "minutes": 900,
+            "selected_by_percent": "10.0",
+        })
+        pid += 1
+
+    players_df = pd.DataFrame(players)
+
+    # Initial squad: 2 GKP, 5 DEF, 5 MID (3 from team 99 + 2 other), 3 FWD
+    squad_ids = (
+        players_df[players_df["position"] == "GKP"].head(2)["element_id"].tolist()
+        + players_df[players_df["position"] == "DEF"].head(5)["element_id"].tolist()
+        + team99_mids[:3]  # 3 from team 99
+        + players_df[players_df["team"] != 99].query("position == 'MID'")["element_id"].tolist()  # 2 other MIDs
+        + players_df[players_df["position"] == "FWD"].head(3)["element_id"].tolist()
+    )
+    squad = [
+        {"element_id": p, "purchase_price": 50, "selling_price": 50}
+        for p in squad_ids
+    ]
+    user_state = UserState(squad=squad, bank=100, ft_balance=2)
+
+    # Give team-99 MIDs high xP to incentivize picking all 5
+    xp_overrides = {mid: 10.0 for mid in team99_mids}
+    xp_df = _make_xp_df(players_df, gw=10, horizon=1, xp_overrides=xp_overrides)
+
+    solver = MPOSolver(horizon=1, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    # Count per-team in the squad
+    team_map = players_df.set_index("element_id")["team"].to_dict()
+    for week in plan:
+        team_counts = {}
+        for pid in week["squad"]:
+            t = team_map[pid]
+            team_counts[t] = team_counts.get(t, 0) + 1
+        for t, count in team_counts.items():
+            assert count <= 3, f"GW{week['gameweek']}: team {t} has {count} players"
+
+
+def test_solver_respects_budget():
+    """Solver must not exceed total budget even when expensive players have high xP."""
+    players_df, squad_ids, user_state = _make_test_data()
+
+    # Make 3 non-squad players expensive with high xP
+    expensive_ids = []
+    for pos in ["DEF", "MID", "FWD"]:
+        non_squad = players_df[
+            (players_df["position"] == pos) & ~players_df["element_id"].isin(squad_ids)
+        ].iloc[0]["element_id"]
+        expensive_ids.append(non_squad)
+
+    players_df.loc[players_df["element_id"].isin(expensive_ids), "now_cost"] = 100
+
+    # Budget = bank(100) + 15 * selling_price(50) = 850
+    total_budget = user_state.bank + sum(p["selling_price"] for p in user_state.squad)
+
+    xp_overrides = {pid: 15.0 for pid in expensive_ids}
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2, xp_overrides=xp_overrides)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    cost_map = players_df.set_index("element_id")["now_cost"].to_dict()
+    for week in plan:
+        squad_cost = sum(cost_map[pid] for pid in week["squad"])
+        assert squad_cost <= total_budget, (
+            f"GW{week['gameweek']}: cost {squad_cost} exceeds budget {total_budget}"
+        )
+
+
+def test_solver_ft_accumulation():
+    """FT should roll over (1→2→3) when no transfers are made."""
+    players_df, squad_ids, user_state = _make_test_data()
+    user_state = UserState(
+        squad=user_state.squad, bank=user_state.bank, ft_balance=1,
+    )
+
+    # Uniform xP → no incentive to transfer
+    xp_df = _make_xp_df(players_df, gw=10, horizon=3)
+
+    solver = MPOSolver(horizon=3, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    # No transfers should be made
+    for week in plan:
+        assert week["num_transfers"] == 0, f"GW{week['gameweek']}: unexpected transfers"
+
+    # FT should accumulate: 1, 2, 3
+    assert plan[0]["ft_available"] == 1
+    assert plan[1]["ft_available"] == 2
+    assert plan[2]["ft_available"] == 3

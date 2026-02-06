@@ -111,9 +111,18 @@ class MPOSolver:
         # --- Decision variables ---
         # x[p][w] = 1 if player p is in squad at week w
         x = {}
+        # in_xi[p][w] = 1 if player p is in starting XI at week w
+        in_xi = {}
+        # is_captain[p][w] = 1 if player p is captain at week w
+        is_captain = {}
+        # is_vc[p][w] = 1 if player p is vice-captain at week w
+        is_vc = {}
         for p in player_ids:
             for w in weeks:
                 x[p, w] = pulp.LpVariable(f"x_{p}_{w}", cat="Binary")
+                in_xi[p, w] = pulp.LpVariable(f"xi_{p}_{w}", cat="Binary")
+                is_captain[p, w] = pulp.LpVariable(f"cap_{p}_{w}", cat="Binary")
+                is_vc[p, w] = pulp.LpVariable(f"vc_{p}_{w}", cat="Binary")
 
         # transfer_in[p][w] = 1 if player p is bought at week w
         t_in = {}
@@ -143,15 +152,17 @@ class MPOSolver:
             did_transfer[w] = pulp.LpVariable(f"didtrans_{w}", cat="Binary")
 
         # --- Objective function ---
-        # Maximize Σ γ^w × (SquadPoints_w - transfer_cost × paid_transfers_w)
+        # Maximize Σ γ^w × (StarterPoints_w + CaptainBonus_w + VCBonus_w - TransferCost_w)
+        # Only starters score; captain gets +1x (2x total); VC gets +0.1x (tiebreaker)
         obj = []
         for i, w in enumerate(weeks):
             gamma_w = self.decay ** (i + 1)
-            # Squad points for this week
             for p in player_ids:
                 xp_val = xp_lookup.get((p, w), 0.0)
                 if xp_val != 0:
-                    obj.append(gamma_w * xp_val * x[p, w])
+                    obj.append(gamma_w * xp_val * in_xi[p, w])       # Starter points
+                    obj.append(gamma_w * xp_val * is_captain[p, w])   # Captain +1x
+                    obj.append(gamma_w * 0.1 * xp_val * is_vc[p, w]) # VC tiebreaker
             # Transfer penalty
             obj.append(-gamma_w * self.transfer_cost * paid_transfers[w])
 
@@ -300,6 +311,63 @@ class MPOSolver:
                 f"budget_{w}",
             )
 
+            # 10. Starting XI size = 11
+            prob += (
+                pulp.lpSum(in_xi[p, w] for p in player_ids) == 11,
+                f"xi_size_{w}",
+            )
+
+            # 11. Can only start if in squad
+            for p in player_ids:
+                prob += (
+                    in_xi[p, w] <= x[p, w],
+                    f"xi_in_squad_{p}_{w}",
+                )
+
+            # 12. Starting XI formation
+            gkp_players = [p for p in player_ids if player_info[p]["element_type"] == 1]
+            def_players = [p for p in player_ids if player_info[p]["element_type"] == 2]
+            fwd_players = [p for p in player_ids if player_info[p]["element_type"] == 4]
+
+            prob += (
+                pulp.lpSum(in_xi[p, w] for p in gkp_players) == 1,
+                f"xi_gkp_{w}",
+            )
+            prob += (
+                pulp.lpSum(in_xi[p, w] for p in def_players) >= 3,
+                f"xi_def_min_{w}",
+            )
+            prob += (
+                pulp.lpSum(in_xi[p, w] for p in fwd_players) >= 1,
+                f"xi_fwd_min_{w}",
+            )
+
+            # 13. Exactly one captain, must be in starting XI
+            prob += (
+                pulp.lpSum(is_captain[p, w] for p in player_ids) == 1,
+                f"one_captain_{w}",
+            )
+            for p in player_ids:
+                prob += (
+                    is_captain[p, w] <= in_xi[p, w],
+                    f"captain_in_xi_{p}_{w}",
+                )
+
+            # 14. Exactly one vice-captain, must be in starting XI, != captain
+            prob += (
+                pulp.lpSum(is_vc[p, w] for p in player_ids) == 1,
+                f"one_vc_{w}",
+            )
+            for p in player_ids:
+                prob += (
+                    is_vc[p, w] <= in_xi[p, w],
+                    f"vc_in_xi_{p}_{w}",
+                )
+                prob += (
+                    is_captain[p, w] + is_vc[p, w] <= 1,
+                    f"cap_vc_diff_{p}_{w}",
+                )
+
         # --- Solve ---
         n_vars = len(prob.variables())
         n_constraints = len(prob.constraints)
@@ -321,6 +389,10 @@ class MPOSolver:
         prev_squad = current_squad_ids.copy()
         for w in weeks:
             squad_w = {p for p in player_ids if pulp.value(x[p, w]) > 0.5}
+            xi_w = {p for p in player_ids if pulp.value(in_xi[p, w]) > 0.5}
+            bench_w = squad_w - xi_w
+            captain_w = next(p for p in player_ids if pulp.value(is_captain[p, w]) > 0.5)
+            vc_w = next(p for p in player_ids if pulp.value(is_vc[p, w]) > 0.5)
             transfers_in = squad_w - prev_squad
             transfers_out = prev_squad - squad_w
             ft_used = int(round(pulp.value(num_transfers[w])))
@@ -328,7 +400,8 @@ class MPOSolver:
             ft = int(round(pulp.value(ft_avail[w])))
 
             # Log per-week details
-            squad_xp = sum(xp_lookup.get((p, w), 0.0) for p in squad_w)
+            xi_xp = sum(xp_lookup.get((p, w), 0.0) for p in xi_w)
+            captain_xp = xp_lookup.get((captain_w, w), 0.0)
             squad_cost = sum(player_info[p]["now_cost"] for p in squad_w) / 10
             if transfers_in:
                 in_str = ", ".join(
@@ -342,12 +415,20 @@ class MPOSolver:
                             w, in_str, out_str, ft_used, ft, paid)
             else:
                 logger.info("  GW%d: No transfers (FT banked: %d)", w, ft)
-            logger.info("         Squad xP: %.1f | Squad cost: £%.1fm | Hit: -%dpts",
-                        squad_xp, squad_cost, paid * self.transfer_cost)
+            logger.info("         Captain: %s (%.1f xP x2) | VC: %s",
+                        name_map.get(captain_w, str(captain_w)), captain_xp,
+                        name_map.get(vc_w, str(vc_w)))
+            logger.info("         XI xP: %.1f + captain bonus: %.1f = %.1f | Cost: £%.1fm | Hit: -%dpts",
+                        xi_xp, captain_xp, xi_xp + captain_xp, squad_cost,
+                        paid * self.transfer_cost)
 
             plan.append({
                 "gameweek": w,
                 "squad": sorted(squad_w),
+                "starting_xi": sorted(xi_w),
+                "bench": sorted(bench_w),
+                "captain": captain_w,
+                "vice_captain": vc_w,
                 "transfers_in": sorted(transfers_in),
                 "transfers_out": sorted(transfers_out),
                 "num_transfers": ft_used,
@@ -369,6 +450,8 @@ def format_plan(plan: list[dict], players_df: pd.DataFrame) -> str:
         n_trans = week["num_transfers"]
         paid = week["paid_transfers"]
         ft = week["ft_available"]
+        captain = week.get("captain")
+        vc = week.get("vice_captain")
 
         if n_trans == 0:
             lines.append(f"GW{gw}: Roll transfer (FT: {ft})")
@@ -380,5 +463,10 @@ def format_plan(plan: list[dict], players_df: pd.DataFrame) -> str:
             )
             hit = f" (-{paid * 4}pts)" if paid > 0 else ""
             lines.append(f"GW{gw}: {moves}{hit} (FT: {ft})")
+
+        if captain is not None:
+            cap_name = name_map.get(captain, f"#{captain}")
+            vc_name = name_map.get(vc, f"#{vc}") if vc else "?"
+            lines.append(f"      Captain: {cap_name} (C) | Vice: {vc_name} (V)")
 
     return "\n".join(lines)

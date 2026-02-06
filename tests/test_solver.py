@@ -293,3 +293,65 @@ def test_solver_ft_accumulation():
     assert plan[0]["ft_available"] == 1
     assert plan[1]["ft_available"] == 2
     assert plan[2]["ft_available"] == 3
+
+
+def test_solver_selects_starting_xi():
+    """Solver should select 11 starters and 4 bench players per week."""
+    players_df, squad_ids, user_state = _make_test_data()
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    for week in plan:
+        assert len(week["starting_xi"]) == 11, f"GW{week['gameweek']}: XI has {len(week['starting_xi'])}"
+        assert len(week["bench"]) == 4, f"GW{week['gameweek']}: bench has {len(week['bench'])}"
+        assert set(week["starting_xi"]) | set(week["bench"]) == set(week["squad"])
+
+
+def test_solver_captain_and_vc_in_xi():
+    """Captain and VC must both be in starting XI and be different players."""
+    players_df, squad_ids, user_state = _make_test_data()
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    for week in plan:
+        assert week["captain"] in week["starting_xi"], f"GW{week['gameweek']}: captain not in XI"
+        assert week["vice_captain"] in week["starting_xi"], f"GW{week['gameweek']}: VC not in XI"
+        assert week["captain"] != week["vice_captain"], f"GW{week['gameweek']}: captain == VC"
+
+
+def test_solver_captain_highest_xp():
+    """Captain should be the player with the highest xP."""
+    players_df, squad_ids, user_state = _make_test_data()
+
+    # Give one MID player much higher xP than everyone else
+    star_pid = players_df[players_df["position"] == "MID"].iloc[0]["element_id"]
+    xp_overrides = {star_pid: 20.0}  # Everyone else gets 4.0
+    xp_df = _make_xp_df(players_df, gw=10, horizon=1, xp_overrides=xp_overrides)
+
+    solver = MPOSolver(horizon=1, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    assert plan[0]["captain"] == star_pid
+
+
+def test_solver_xi_valid_formation():
+    """Starting XI must have a valid formation: 1 GKP, 3-5 DEF, 2-5 MID, 1-3 FWD."""
+    players_df, squad_ids, user_state = _make_test_data()
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    pos_map = players_df.set_index("element_id")["position"].to_dict()
+    for week in plan:
+        counts = {"GKP": 0, "DEF": 0, "MID": 0, "FWD": 0}
+        for pid in week["starting_xi"]:
+            counts[pos_map[pid]] += 1
+        assert counts["GKP"] == 1, f"GW{week['gameweek']}: {counts['GKP']} GKP in XI"
+        assert 3 <= counts["DEF"] <= 5, f"GW{week['gameweek']}: {counts['DEF']} DEF in XI"
+        assert 2 <= counts["MID"] <= 5, f"GW{week['gameweek']}: {counts['MID']} MID in XI"
+        assert 1 <= counts["FWD"] <= 3, f"GW{week['gameweek']}: {counts['FWD']} FWD in XI"

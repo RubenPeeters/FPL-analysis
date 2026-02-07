@@ -24,6 +24,54 @@ def compute_selling_price(purchase_price: int, current_price: int) -> int:
     return purchase_price + profit
 
 
+def _resolve_chip_policy(
+    user_state: UserState,
+    chip_name: str,
+    weeks: list[int],
+) -> tuple[bool, int | None, set[int]]:
+    """Resolve chip availability and horizon constraints for the solver."""
+    raw = (user_state.chips or {}).get(chip_name, {}) or {}
+    available = bool(raw.get("available", False))
+    forced_gw = raw.get("forced_gw")
+    if forced_gw is not None:
+        forced_gw = int(forced_gw)
+        available = True
+
+    allowed_raw = raw.get("allowed_gws") or []
+    allowed = {int(gw) for gw in allowed_raw}
+    if forced_gw is not None:
+        allowed.add(forced_gw)
+
+    if not available:
+        return False, None, set()
+
+    if not allowed:
+        allowed = set(weeks)
+    else:
+        allowed = {gw for gw in allowed if gw in weeks}
+
+    if forced_gw is not None and forced_gw not in weeks:
+        logger.warning(
+            "Chip '%s' forced_gw=%d is outside horizon (GW%d-GW%d); ignoring forced week.",
+            chip_name,
+            forced_gw,
+            weeks[0],
+            weeks[-1],
+        )
+        forced_gw = None
+
+    if not allowed:
+        logger.warning(
+            "Chip '%s' is available but has no allowed weeks in horizon (GW%d-GW%d).",
+            chip_name,
+            weeks[0],
+            weeks[-1],
+        )
+        return False, None, set()
+
+    return True, forced_gw, allowed
+
+
 class MPOSolver:
     """Multi-Period Optimization solver for FPL squad selection.
 
@@ -86,6 +134,19 @@ class MPOSolver:
                      ", ".join(name_map.get(p, str(p)) for p in sorted(current_squad_ids)))
         logger.info("Bank: £%.1fm | Free transfers: %d",
                      user_state.bank / 10, user_state.ft_balance)
+        tc_available, tc_forced_gw, tc_allowed = _resolve_chip_policy(
+            user_state, "triple_captain", weeks
+        )
+        bb_available, bb_forced_gw, bb_allowed = _resolve_chip_policy(
+            user_state, "bench_boost", weeks
+        )
+        logger.info(
+            "Chip policy | TC: %s%s | BB: %s%s",
+            f"on ({sorted(tc_allowed)})" if tc_available else "off",
+            f", forced GW{tc_forced_gw}" if tc_forced_gw is not None else "",
+            f"on ({sorted(bb_allowed)})" if bb_available else "off",
+            f", forced GW{bb_forced_gw}" if bb_forced_gw is not None else "",
+        )
 
         # Purchase prices for currently owned players
         purchase_prices = {}
@@ -113,16 +174,25 @@ class MPOSolver:
         x = {}
         # in_xi[p][w] = 1 if player p is in starting XI at week w
         in_xi = {}
+        # on_bench[p][w] = 1 if player p is on the bench at week w
+        on_bench = {}
         # is_captain[p][w] = 1 if player p is captain at week w
         is_captain = {}
         # is_vc[p][w] = 1 if player p is vice-captain at week w
         is_vc = {}
+        # tc_cap_extra[p][w] = 1 if triple captain is active and p is captain in week w
+        tc_cap_extra = {}
+        # bb_bench_points[p][w] = 1 if bench boost is active and p is on bench in week w
+        bb_bench_points = {}
         for p in player_ids:
             for w in weeks:
                 x[p, w] = pulp.LpVariable(f"x_{p}_{w}", cat="Binary")
                 in_xi[p, w] = pulp.LpVariable(f"xi_{p}_{w}", cat="Binary")
+                on_bench[p, w] = pulp.LpVariable(f"bench_{p}_{w}", cat="Binary")
                 is_captain[p, w] = pulp.LpVariable(f"cap_{p}_{w}", cat="Binary")
                 is_vc[p, w] = pulp.LpVariable(f"vc_{p}_{w}", cat="Binary")
+                tc_cap_extra[p, w] = pulp.LpVariable(f"tc_cap_{p}_{w}", cat="Binary")
+                bb_bench_points[p, w] = pulp.LpVariable(f"bb_bench_{p}_{w}", cat="Binary")
 
         # transfer_in[p][w] = 1 if player p is bought at week w
         t_in = {}
@@ -151,26 +221,68 @@ class MPOSolver:
             ft_avail[w] = pulp.LpVariable(f"ft_{w}", lowBound=1, upBound=self.max_ft, cat="Integer")
             did_transfer[w] = pulp.LpVariable(f"didtrans_{w}", cat="Binary")
 
+        # Chip usage variables
+        use_tc = {w: pulp.LpVariable(f"use_tc_{w}", cat="Binary") for w in weeks}
+        use_bb = {w: pulp.LpVariable(f"use_bb_{w}", cat="Binary") for w in weeks}
+
         # --- Objective function ---
-        # Maximize Σ γ^w × (StarterPoints_w + CaptainBonus_w + VCBonus_w - TransferCost_w)
-        # Only starters score; captain gets +1x (2x total); VC gets +0.1x (tiebreaker)
+        # Maximize discounted expected points:
+        # starters + baseline captain bonus (+1x) + optional chip bonuses + VC tiebreak - transfer hits
         obj = []
         for i, w in enumerate(weeks):
             gamma_w = self.decay ** (i + 1)
             for p in player_ids:
                 xp_val = xp_lookup.get((p, w), 0.0)
                 if xp_val != 0:
-                    obj.append(gamma_w * xp_val * in_xi[p, w])       # Starter points
-                    obj.append(gamma_w * xp_val * is_captain[p, w])   # Captain +1x
-                    obj.append(gamma_w * 0.1 * xp_val * is_vc[p, w]) # VC tiebreaker
+                    obj.append(gamma_w * xp_val * in_xi[p, w])               # Starter points
+                    obj.append(gamma_w * xp_val * is_captain[p, w])          # Captain +1x
+                    obj.append(gamma_w * xp_val * tc_cap_extra[p, w])        # Triple captain +1x
+                    obj.append(gamma_w * xp_val * bb_bench_points[p, w])     # Bench boost points
+                    obj.append(gamma_w * 0.1 * xp_val * is_vc[p, w])         # VC tiebreaker
             # Transfer penalty
             obj.append(-gamma_w * self.transfer_cost * paid_transfers[w])
 
         prob += pulp.lpSum(obj)
 
+        # --- Chip constraints ---
+        # At most one of each chip in horizon, optionally forced to a specific GW.
+        if tc_available:
+            prob += (
+                pulp.lpSum(use_tc[w] for w in weeks) <= 1,
+                "tc_once",
+            )
+            for w in weeks:
+                if w not in tc_allowed:
+                    prob += (use_tc[w] == 0, f"tc_not_allowed_{w}")
+            if tc_forced_gw is not None:
+                prob += (use_tc[tc_forced_gw] == 1, f"tc_forced_{tc_forced_gw}")
+        else:
+            for w in weeks:
+                prob += (use_tc[w] == 0, f"tc_disabled_{w}")
+
+        if bb_available:
+            prob += (
+                pulp.lpSum(use_bb[w] for w in weeks) <= 1,
+                "bb_once",
+            )
+            for w in weeks:
+                if w not in bb_allowed:
+                    prob += (use_bb[w] == 0, f"bb_not_allowed_{w}")
+            if bb_forced_gw is not None:
+                prob += (use_bb[bb_forced_gw] == 1, f"bb_forced_{bb_forced_gw}")
+        else:
+            for w in weeks:
+                prob += (use_bb[w] == 0, f"bb_disabled_{w}")
+
         # --- Constraints ---
         for w in weeks:
             w_idx = weeks.index(w)
+
+            # 0. Cannot play more than one chip in the same week
+            prob += (
+                use_tc[w] + use_bb[w] <= 1,
+                f"one_chip_max_{w}",
+            )
 
             # 1. Squad size = 15
             prob += (
@@ -323,6 +435,11 @@ class MPOSolver:
                     in_xi[p, w] <= x[p, w],
                     f"xi_in_squad_{p}_{w}",
                 )
+                # Bench indicator complements XI indicator within the 15-player squad.
+                prob += (
+                    in_xi[p, w] + on_bench[p, w] == x[p, w],
+                    f"bench_split_{p}_{w}",
+                )
 
             # 12. Starting XI formation
             gkp_players = [p for p in player_ids if player_info[p]["element_type"] == 1]
@@ -352,6 +469,19 @@ class MPOSolver:
                     is_captain[p, w] <= in_xi[p, w],
                     f"captain_in_xi_{p}_{w}",
                 )
+                # Triple-captain extra points apply only when TC chip is active.
+                prob += (
+                    tc_cap_extra[p, w] <= is_captain[p, w],
+                    f"tc_cap_link_cap_{p}_{w}",
+                )
+                prob += (
+                    tc_cap_extra[p, w] <= use_tc[w],
+                    f"tc_cap_link_chip_{p}_{w}",
+                )
+                prob += (
+                    tc_cap_extra[p, w] >= is_captain[p, w] + use_tc[w] - 1,
+                    f"tc_cap_link_lower_{p}_{w}",
+                )
 
             # 14. Exactly one vice-captain, must be in starting XI, != captain
             prob += (
@@ -366,6 +496,19 @@ class MPOSolver:
                 prob += (
                     is_captain[p, w] + is_vc[p, w] <= 1,
                     f"cap_vc_diff_{p}_{w}",
+                )
+                # Bench-boost points apply only to benched players in BB week.
+                prob += (
+                    bb_bench_points[p, w] <= on_bench[p, w],
+                    f"bb_bench_link_bench_{p}_{w}",
+                )
+                prob += (
+                    bb_bench_points[p, w] <= use_bb[w],
+                    f"bb_bench_link_chip_{p}_{w}",
+                )
+                prob += (
+                    bb_bench_points[p, w] >= on_bench[p, w] + use_bb[w] - 1,
+                    f"bb_bench_link_lower_{p}_{w}",
                 )
 
         # --- Solve ---
@@ -390,7 +533,7 @@ class MPOSolver:
         for w in weeks:
             squad_w = {p for p in player_ids if pulp.value(x[p, w]) > 0.5}
             xi_w = {p for p in player_ids if pulp.value(in_xi[p, w]) > 0.5}
-            bench_w = squad_w - xi_w
+            bench_w = {p for p in player_ids if pulp.value(on_bench[p, w]) > 0.5}
             captain_w = next(p for p in player_ids if pulp.value(is_captain[p, w]) > 0.5)
             vc_w = next(p for p in player_ids if pulp.value(is_vc[p, w]) > 0.5)
             transfers_in = squad_w - prev_squad
@@ -398,10 +541,25 @@ class MPOSolver:
             ft_used = int(round(pulp.value(num_transfers[w])))
             paid = int(round(pulp.value(paid_transfers[w])))
             ft = int(round(pulp.value(ft_avail[w])))
+            tc_active = pulp.value(use_tc[w]) > 0.5
+            bb_active = pulp.value(use_bb[w]) > 0.5
+            chip_w = "triple_captain" if tc_active else ("bench_boost" if bb_active else None)
+
+            bench_gk = next(
+                (p for p in bench_w if player_info[p]["element_type"] == 1),
+                None,
+            )
+            bench_outfield = sorted(
+                [p for p in bench_w if player_info[p]["element_type"] != 1],
+                key=lambda p: (xp_lookup.get((p, w), 0.0), -p),
+                reverse=True,
+            )
+            bench_display = ([bench_gk] if bench_gk is not None else []) + bench_outfield
 
             # Log per-week details
             xi_xp = sum(xp_lookup.get((p, w), 0.0) for p in xi_w)
             captain_xp = xp_lookup.get((captain_w, w), 0.0)
+            bench_xp = sum(xp_lookup.get((p, w), 0.0) for p in bench_w)
             squad_cost = sum(player_info[p]["now_cost"] for p in squad_w) / 10
             if transfers_in:
                 in_str = ", ".join(
@@ -415,11 +573,18 @@ class MPOSolver:
                             w, in_str, out_str, ft_used, ft, paid)
             else:
                 logger.info("  GW%d: No transfers (FT banked: %d)", w, ft)
-            logger.info("         Captain: %s (%.1f xP x2) | VC: %s",
+            cap_mult = 3 if tc_active else 2
+            logger.info("         Captain: %s (%.1f xP x%d) | VC: %s",
                         name_map.get(captain_w, str(captain_w)), captain_xp,
-                        name_map.get(vc_w, str(vc_w)))
-            logger.info("         XI xP: %.1f + captain bonus: %.1f = %.1f | Cost: £%.1fm | Hit: -%dpts",
-                        xi_xp, captain_xp, xi_xp + captain_xp, squad_cost,
+                        cap_mult, name_map.get(vc_w, str(vc_w)))
+            logger.info(
+                "         Chip: %s | Bench: %s",
+                chip_w or "none",
+                ", ".join(name_map.get(p, str(p)) for p in bench_display),
+            )
+            chip_bonus = (captain_xp if tc_active else 0.0) + (bench_xp if bb_active else 0.0)
+            logger.info("         XI xP: %.1f + baseline captain: %.1f + chip bonus: %.1f = %.1f | Cost: £%.1fm | Hit: -%dpts",
+                        xi_xp, captain_xp, chip_bonus, xi_xp + captain_xp + chip_bonus, squad_cost,
                         paid * self.transfer_cost)
 
             plan.append({
@@ -427,8 +592,11 @@ class MPOSolver:
                 "squad": sorted(squad_w),
                 "starting_xi": sorted(xi_w),
                 "bench": sorted(bench_w),
+                "bench_gk": bench_gk,
+                "bench_order": bench_outfield,
                 "captain": captain_w,
                 "vice_captain": vc_w,
+                "chip": chip_w,
                 "transfers_in": sorted(transfers_in),
                 "transfers_out": sorted(transfers_out),
                 "num_transfers": ft_used,
@@ -452,6 +620,9 @@ def format_plan(plan: list[dict], players_df: pd.DataFrame) -> str:
         ft = week["ft_available"]
         captain = week.get("captain")
         vc = week.get("vice_captain")
+        chip = week.get("chip")
+        bench_gk = week.get("bench_gk")
+        bench_order = week.get("bench_order") or []
 
         if n_trans == 0:
             lines.append(f"GW{gw}: Roll transfer (FT: {ft})")
@@ -468,5 +639,15 @@ def format_plan(plan: list[dict], players_df: pd.DataFrame) -> str:
             cap_name = name_map.get(captain, f"#{captain}")
             vc_name = name_map.get(vc, f"#{vc}") if vc else "?"
             lines.append(f"      Captain: {cap_name} (C) | Vice: {vc_name} (V)")
+        if chip:
+            lines.append(f"      Chip: {chip}")
+        if bench_gk is not None or bench_order:
+            parts = []
+            if bench_gk is not None:
+                parts.append(f"GK: {name_map.get(bench_gk, f'#{bench_gk}')}")
+            if bench_order:
+                ordered = " > ".join(name_map.get(p, f"#{p}") for p in bench_order)
+                parts.append(f"Outfield: {ordered}")
+            lines.append(f"      Bench order: {' | '.join(parts)}")
 
     return "\n".join(lines)

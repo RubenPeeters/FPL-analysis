@@ -38,6 +38,85 @@ def scrape(player_details: bool):
         click.echo("Player details saved.")
 
 
+@cli.command("scrape-understat")
+@click.option("--seasons", multiple=True, type=int, help="Start years to process (e.g., 2020 2021).")
+@click.option("--overwrite", is_flag=True, help="Overwrite existing files.")
+@click.option("--raw-only", is_flag=True, help="Only save raw league data.")
+@click.option("--processed-only", is_flag=True, help="Only save processed match data.")
+def scrape_understat(seasons: tuple[int, ...], overwrite: bool, raw_only: bool, processed_only: bool):
+    """Fetch Understat data (live) and save to disk."""
+    from fpl.understat import UnderstatScraper
+
+    scraper = UnderstatScraper()
+    season_list = list(seasons) if seasons else scraper.seasons
+    if not season_list:
+        raise click.ClickException("No seasons provided. Use --seasons or set understat.seasons in config.yaml.")
+
+    if not processed_only:
+        click.echo("Fetching Understat raw league data...")
+        scraper.save_all_seasons(seasons=season_list, overwrite=overwrite)
+    if not raw_only:
+        click.echo("Fetching Understat match data...")
+        for season in season_list:
+            scraper.save_player_matches(season, overwrite=overwrite)
+            scraper.save_team_matches(season, overwrite=overwrite)
+    click.echo("Understat data saved.")
+
+
+@cli.command()
+@click.option("--seasons", multiple=True, type=int, help="Start years to process (e.g., 2020 2021).")
+@click.option(
+    "--predictor",
+    "predictors",
+    multiple=True,
+    type=click.Choice(["heuristic", "lgbm", "openfpl"]),
+    default=("heuristic", "lgbm"),
+    show_default=True,
+    help="Predictors to evaluate.",
+)
+@click.option("--start-gw", type=int, default=None, help="First gameweek to evaluate.")
+@click.option("--end-gw", type=int, default=None, help="Last gameweek to evaluate.")
+@click.option("--top-n", type=int, default=11, help="Top-N players for points metric.")
+@click.option("--output-dir", default=None, help="Output directory for backtest results.")
+@click.argument("extra_seasons", nargs=-1, type=int)
+def backtest(
+    seasons: tuple[int, ...],
+    predictors: tuple[str, ...],
+    start_gw: int | None,
+    end_gw: int | None,
+    top_n: int,
+    output_dir: str | None,
+    extra_seasons: tuple[int, ...],
+):
+    """Run historical backtests for one or more predictors."""
+    from fpl.backtest import run_backtest
+
+    cfg = load_config()
+    season_list = list(seasons) + list(extra_seasons)
+    if not season_list:
+        season_list = cfg.get("understat", {}).get("seasons", [])
+    if season_list:
+        seen = set()
+        season_list = [s for s in season_list if not (s in seen or seen.add(s))]
+    if not season_list:
+        raise click.ClickException("No seasons provided. Use --seasons or set understat.seasons in config.yaml.")
+
+    click.echo("Running backtest...")
+    outputs = run_backtest(
+        seasons=season_list,
+        predictors=list(predictors),
+        start_gw=start_gw,
+        end_gw=end_gw,
+        top_n=top_n,
+        output_dir=output_dir,
+        config=cfg,
+    )
+
+    click.echo(f"Backtest results saved to: {outputs.output_dir}")
+    click.echo("\nSummary:")
+    click.echo(outputs.summary.to_string(index=False))
+
+
 @cli.command()
 def status():
     """Show current squad, bank balance, and free transfers."""
@@ -72,23 +151,43 @@ def status():
 @click.option("--dry-run", is_flag=True, help="Show plan without executing.")
 @click.option("--offline", is_flag=True, help="Use saved data from disk instead of fetching from API.")
 @click.option("--gw", default=None, type=int, help="Override current gameweek (auto-detected if omitted).")
-def optimize(horizon: int | None, decay: float | None, dry_run: bool, offline: bool, gw: int | None):
+@click.option("--predictor", "predictor_choice", type=click.Choice(["heuristic", "lgbm", "openfpl"]),
+              default="lgbm", help="Prediction method (default: lgbm, falls back to heuristic).")
+def optimize(horizon: int | None, decay: float | None, dry_run: bool, offline: bool, gw: int | None,
+             predictor_choice: str):
     """Run the MPO solver and output a transfer plan."""
+    import json
     import pandas as pd
+    from pathlib import Path
 
     from fpl.auth import load_squad
     from fpl.scraper import FPLScraper
     from fpl.solver import MPOSolver, format_plan
-    from fpl.xp import HeuristicPredictor
+    from fpl.xp import HeuristicPredictor, LGBMPredictor, OpenFPLPredictor
+    from fpl.config import PROJECT_ROOT
 
     cfg = load_config()
     opt_cfg = cfg["optimizer"]
     squad_cfg = cfg["squad"]
+    pred_cfg = cfg.get("predictor", {})
 
     h = horizon or opt_cfg["horizon"]
     d = decay or opt_cfg["decay"]
 
     scraper = FPLScraper(cfg)
+
+    # In offline mode, never fetch missing player history from network.
+    def _offline_player_history(player_id: int) -> pd.DataFrame:
+        cache_path = scraper.data_dir / "player_details" / f"{player_id}.json"
+        if not cache_path.exists():
+            return pd.DataFrame()
+        with open(cache_path) as f:
+            data = json.load(f)
+        if "history" in data and data["history"]:
+            return pd.DataFrame(data["history"])
+        return pd.DataFrame()
+
+    history_fn = _offline_player_history if offline else scraper.get_player_history
 
     if offline:
         click.echo("Loading saved data from disk...")
@@ -124,7 +223,39 @@ def optimize(horizon: int | None, decay: float | None, dry_run: bool, offline: b
 
     # Generate xP predictions
     click.echo("Generating xP predictions...")
-    predictor = HeuristicPredictor(player_history_fn=scraper.get_player_history)
+    predictor = None
+    if predictor_choice == "lgbm":
+        model_path = pred_cfg.get("lgbm_model_path", "data/models/lgbm_xp.txt")
+        model_file = Path(model_path)
+        if not model_file.is_absolute():
+            model_file = PROJECT_ROOT / model_file
+
+        if not model_file.exists():
+            click.echo(f"LightGBM model not found at {model_file}. Falling back to heuristic.")
+            predictor = HeuristicPredictor(player_history_fn=history_fn)
+        else:
+            try:
+                predictor = LGBMPredictor(model_file, player_history_fn=history_fn)
+            except ImportError as exc:
+                click.echo(f"{exc} Falling back to heuristic.")
+                predictor = HeuristicPredictor(player_history_fn=history_fn)
+    elif predictor_choice == "openfpl":
+        model_dir = pred_cfg.get("openfpl_model_dir", "data/models/openfpl")
+        model_path = Path(model_dir)
+        if not model_path.is_absolute():
+            model_path = PROJECT_ROOT / model_path
+        if not model_path.exists():
+            click.echo(f"OpenFPL model directory not found at {model_path}. Falling back to heuristic.")
+            predictor = HeuristicPredictor(player_history_fn=history_fn)
+        else:
+            try:
+                predictor = OpenFPLPredictor(model_path, player_history_fn=history_fn)
+            except ImportError as exc:
+                click.echo(f"{exc} Falling back to heuristic.")
+                predictor = HeuristicPredictor(player_history_fn=history_fn)
+    else:
+        predictor = HeuristicPredictor(player_history_fn=history_fn)
+
     xp_df = predictor.predict(players_df, fixtures_df, current_gw, h)
 
     # Run solver

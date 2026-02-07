@@ -12,6 +12,16 @@ scraper:
   backoff_factor: 2   # Exponential backoff multiplier
   data_dir: data      # Where to save scraped data
 
+understat:
+  league: EPL
+  seasons: [2020, 2021, 2022, 2023, 2024]  # 2020-21 to 2024-25 start years
+  data_dir: data/understat
+  local_repo: /tmp/fpl_hist
+
+predictor:
+  lgbm_model_path: data/models/lgbm_xp.txt
+  openfpl_model_dir: data/models/openfpl
+
 squad:
   size: 15
   composition:

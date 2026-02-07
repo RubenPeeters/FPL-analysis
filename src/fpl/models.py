@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 
 POSITION_MAP = {1: "GKP", 2: "DEF", 3: "MID", 4: "FWD"}
@@ -42,6 +43,7 @@ class UserState:
     squad: list[dict] = field(default_factory=list)  # [{element_id, purchase_price, selling_price}]
     bank: int = 0  # In £0.1m units
     ft_balance: int = 1  # Free transfers available
+    chips: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def bank_m(self) -> float:

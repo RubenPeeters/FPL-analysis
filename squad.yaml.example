@@ -6,6 +6,16 @@
 bank: 15              # Money in the bank (£0.1m units)
 ft_balance: 2         # Free transfers available
 
+# Optional chip planning (supported: triple_captain, bench_boost)
+# Value forms:
+# - true/false: chip available, solver chooses GW in horizon
+# - 30: force chip in GW30
+# - [29, 30, 31]: limit chip to allowed GWs
+# - {available: true, gw: 30, allowed_gws: [30, 31]}
+# chips:
+#   triple_captain: true
+#   bench_boost: 30
+
 players:
   # Goalkeepers (2)
   - element_id: 328   # e.g., Raya

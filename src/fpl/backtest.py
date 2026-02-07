@@ -6,14 +6,18 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
+import pulp
 
 from fpl.config import PROJECT_ROOT, load_config
 from fpl.datasets import build_training_dataset, load_fpl_historical_season, load_fpl_players_season
-from fpl.features import compute_rolling_means
-from fpl.xp import HeuristicPredictor, LGBMPredictor, _PLAYER_STATS
+from fpl.features import compute_rolling_means, normalize_text
+from fpl.models import POSITION_MAP, UserState
+from fpl.solver import MPOSolver
+from fpl.xp import HeuristicPredictor, LGBMPredictor, OpenFPLPredictor, _PLAYER_STATS
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +29,23 @@ class BacktestOutputs:
     output_dir: Path
 
 
+@dataclass
+class StrategyBacktestOutputs:
+    summary: pd.DataFrame
+    by_gw: pd.DataFrame
+    output_dir: Path
+
+
 def build_fixtures_from_history(fpl_hist: pd.DataFrame) -> pd.DataFrame:
     required = {"gw", "team", "opponent_team", "was_home"}
     missing = required.difference(fpl_hist.columns)
     if missing:
         raise ValueError(f"fpl_hist missing required columns: {sorted(missing)}")
 
-    fx = fpl_hist[["gw", "team", "opponent_team", "was_home"]].dropna().copy()
+    extra_cols = [c for c in ["team_h_score", "team_a_score", "date", "kickoff_time"] if c in fpl_hist.columns]
+    fx = fpl_hist[["gw", "team", "opponent_team", "was_home", *extra_cols]].dropna(
+        subset=["gw", "team", "opponent_team"]
+    ).copy()
     if (
         not pd.api.types.is_numeric_dtype(fx["team"])
         or not pd.api.types.is_numeric_dtype(fx["opponent_team"])
@@ -72,6 +86,35 @@ def build_fixtures_from_history(fpl_hist: pd.DataFrame) -> pd.DataFrame:
     )
     fixtures["team_h_difficulty"] = 3
     fixtures["team_a_difficulty"] = 3
+    if {"team_h_score", "team_a_score"}.issubset(fx.columns):
+        if "kickoff_time" in fx.columns:
+            kickoff_col = "kickoff_time"
+        elif "date" in fx.columns:
+            kickoff_col = "date"
+        else:
+            kickoff_col = None
+
+        details_cols = ["event", "team_h", "team_a", "team_h_score", "team_a_score"]
+        if kickoff_col is not None:
+            details_cols.append(kickoff_col)
+        details = fx[details_cols].copy()
+        details["team_h_score"] = pd.to_numeric(details["team_h_score"], errors="coerce")
+        details["team_a_score"] = pd.to_numeric(details["team_a_score"], errors="coerce")
+        agg_map: dict[str, str] = {"team_h_score": "first", "team_a_score": "first"}
+        if kickoff_col is not None:
+            details[kickoff_col] = pd.to_datetime(details[kickoff_col], errors="coerce")
+            agg_map[kickoff_col] = "first"
+        details = details.groupby(["event", "team_h", "team_a"], as_index=False).agg(agg_map)
+        if kickoff_col is not None:
+            details = details.rename(columns={kickoff_col: "kickoff_time"})
+        fixtures = fixtures.merge(details, on=["event", "team_h", "team_a"], how="left")
+
+    if "team_h_score" not in fixtures.columns:
+        fixtures["team_h_score"] = np.nan
+    if "team_a_score" not in fixtures.columns:
+        fixtures["team_a_score"] = np.nan
+    if "kickoff_time" not in fixtures.columns:
+        fixtures["kickoff_time"] = pd.NaT
     return fixtures
 
 
@@ -87,9 +130,66 @@ def _normalize_players(players: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"players.csv missing required columns: {sorted(missing)}")
 
-    cols = ["element_id", "team", "element_type", "web_name", "chance_of_playing"]
+    cols = ["element_id", "team", "element_type", "web_name", "chance_of_playing", "now_cost"]
     cols = [c for c in cols if c in df.columns]
     return df[cols].copy()
+
+
+def _load_team_lookup(season: int) -> dict[str, int]:
+    """Load normalized team name -> team_id mapping for a historical season."""
+    path = PROJECT_ROOT / "data" / "fpl_historical" / str(season) / "teams.csv"
+    if not path.exists():
+        return {}
+    teams = pd.read_csv(path)
+    if "id" not in teams.columns:
+        return {}
+
+    lookup: dict[str, int] = {}
+    for _, row in teams.iterrows():
+        tid = pd.to_numeric(row.get("id"), errors="coerce")
+        if pd.isna(tid):
+            continue
+        tid_int = int(tid)
+        for col in ("name", "short_name"):
+            if col in teams.columns and pd.notna(row.get(col)):
+                lookup[normalize_text(str(row[col]))] = tid_int
+    return lookup
+
+
+def _to_team_ids(series: pd.Series, lookup: dict[str, int]) -> pd.Series:
+    """Convert mixed team labels (ids, strings, names) into numeric team ids."""
+    out = pd.to_numeric(series, errors="coerce")
+    missing = out.isna()
+    if not missing.any():
+        return out
+
+    mapped = (
+        series[missing]
+        .astype(str)
+        .map(lambda v: lookup.get(normalize_text(v)))
+    )
+    out.loc[missing] = mapped
+    return out
+
+
+def _coerce_team_columns(
+    fpl_hist: pd.DataFrame, players_df: pd.DataFrame, season: int
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Normalize team/opponent team ids using season team metadata."""
+    lookup = _load_team_lookup(season)
+    hist = fpl_hist.copy()
+    hist["team"] = _to_team_ids(hist["team"], lookup)
+    hist["opponent_team"] = _to_team_ids(hist["opponent_team"], lookup)
+    hist = hist.dropna(subset=["team", "opponent_team"]).copy()
+    hist["team"] = hist["team"].astype(int)
+    hist["opponent_team"] = hist["opponent_team"].astype(int)
+
+    players = players_df.copy()
+    if "team" in players.columns:
+        players["team"] = _to_team_ids(players["team"], lookup)
+        players = players[players["team"].notna()].copy()
+        players["team"] = players["team"].astype(int)
+    return hist, players
 
 
 class HistoricalHistoryProvider:
@@ -97,6 +197,10 @@ class HistoricalHistoryProvider:
 
     def __init__(self, hist_df: pd.DataFrame):
         self._hist_df = hist_df
+        self._by_player = {
+            int(pid): grp.copy() for pid, grp in hist_df.groupby("element_id", sort=False)
+        }
+        self._empty = hist_df.iloc[0:0].copy()
         self._current_gw: int | None = None
 
     def set_gw(self, gw: int) -> None:
@@ -105,10 +209,8 @@ class HistoricalHistoryProvider:
     def __call__(self, element_id: int) -> pd.DataFrame:
         if self._current_gw is None:
             raise RuntimeError("Current GW not set on history provider.")
-        return self._hist_df[
-            (self._hist_df["element_id"] == element_id)
-            & (self._hist_df["round"] < self._current_gw)
-        ]
+        player_hist = self._by_player.get(int(element_id), self._empty)
+        return player_hist[player_hist["round"] < self._current_gw]
 
 
 def _precompute_player_features(fpl_hist: pd.DataFrame) -> pd.DataFrame:
@@ -214,6 +316,386 @@ def compute_metrics(pred_df: pd.DataFrame, actual_df: pd.DataFrame, top_n: int) 
     }
 
 
+def _mask_future_fixture_scores(fixtures_df: pd.DataFrame, gameweek: int) -> pd.DataFrame:
+    """Hide future fixture results to avoid leakage in rolling simulation."""
+    fx = fixtures_df.copy()
+    if "team_h_score" in fx.columns:
+        fx.loc[fx["event"] >= gameweek, "team_h_score"] = np.nan
+    if "team_a_score" in fx.columns:
+        fx.loc[fx["event"] >= gameweek, "team_a_score"] = np.nan
+    return fx
+
+
+def _select_initial_squad(
+    players_df: pd.DataFrame,
+    xp_df: pd.DataFrame,
+    gw_start: int,
+    horizon: int,
+    decay: float,
+    budget: int = 1000,
+    composition: dict[str, int] | None = None,
+    max_per_team: int = 3,
+) -> tuple[list[int], int]:
+    """Build an initial 15-player squad at GW1 for a predictor/horizon."""
+    comp = composition or {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}
+    price_col = "now_cost" if "now_cost" in players_df.columns else None
+    if price_col is None:
+        raise ValueError("players_df must contain now_cost for initial squad selection.")
+
+    prob = pulp.LpProblem("FPL_Initial_Squad", pulp.LpMaximize)
+    player_ids = players_df["element_id"].astype(int).tolist()
+    pinfo = players_df.set_index("element_id").to_dict("index")
+    xp_lookup = {
+        (int(r.element_id), int(r.event_id)): float(r.xp)
+        for r in xp_df.itertuples(index=False)
+    }
+
+    x = {pid: pulp.LpVariable(f"x_{pid}", cat="Binary") for pid in player_ids}
+    prob += pulp.lpSum(x.values()) == 15
+
+    # Position composition.
+    for pos_code, pos_name in POSITION_MAP.items():
+        required = int(comp[pos_name])
+        pos_players = [pid for pid in player_ids if int(pinfo[pid]["element_type"]) == pos_code]
+        prob += pulp.lpSum(x[pid] for pid in pos_players) == required
+
+    # Team cap.
+    for team in sorted(players_df["team"].dropna().astype(int).unique()):
+        t_players = [pid for pid in player_ids if int(pinfo[pid]["team"]) == int(team)]
+        prob += pulp.lpSum(x[pid] for pid in t_players) <= max_per_team
+
+    # Budget.
+    prob += pulp.lpSum(int(pinfo[pid][price_col]) * x[pid] for pid in player_ids) <= int(budget)
+
+    # Horizon-weighted squad value.
+    obj = []
+    for pid in player_ids:
+        w_sum = 0.0
+        for i in range(horizon):
+            gw = gw_start + i
+            w_sum += (decay**i) * xp_lookup.get((pid, gw), 0.0)
+        obj.append(w_sum * x[pid])
+    prob += pulp.lpSum(obj)
+
+    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    if prob.status != pulp.constants.LpStatusOptimal:
+        raise RuntimeError(f"Initial squad selection failed: {pulp.LpStatus[prob.status]}")
+
+    squad_ids = [pid for pid in player_ids if pulp.value(x[pid]) > 0.5]
+    total_cost = int(sum(int(pinfo[pid][price_col]) for pid in squad_ids))
+    return sorted(squad_ids), int(budget - total_cost)
+
+
+def _pick_xi_and_captain(
+    squad_ids: list[int],
+    players_df: pd.DataFrame,
+    xp_df: pd.DataFrame,
+    gameweek: int,
+) -> tuple[list[int], int]:
+    """Pick XI + captain from a fixed 15-player squad for one GW."""
+    prob = pulp.LpProblem("FPL_XI_Pick", pulp.LpMaximize)
+    pinfo = players_df.set_index("element_id").to_dict("index")
+    xp_lookup = {
+        int(r.element_id): float(r.xp)
+        for r in xp_df[xp_df["event_id"] == gameweek].itertuples(index=False)
+    }
+
+    xi = {pid: pulp.LpVariable(f"xi_{pid}", cat="Binary") for pid in squad_ids}
+    cap = {pid: pulp.LpVariable(f"cap_{pid}", cat="Binary") for pid in squad_ids}
+
+    prob += pulp.lpSum(xi.values()) == 11
+    gk = [pid for pid in squad_ids if int(pinfo[pid]["element_type"]) == 1]
+    de = [pid for pid in squad_ids if int(pinfo[pid]["element_type"]) == 2]
+    mi = [pid for pid in squad_ids if int(pinfo[pid]["element_type"]) == 3]
+    fw = [pid for pid in squad_ids if int(pinfo[pid]["element_type"]) == 4]
+
+    prob += pulp.lpSum(xi[pid] for pid in gk) == 1
+    prob += pulp.lpSum(xi[pid] for pid in de) >= 3
+    prob += pulp.lpSum(xi[pid] for pid in de) <= 5
+    prob += pulp.lpSum(xi[pid] for pid in mi) >= 2
+    prob += pulp.lpSum(xi[pid] for pid in mi) <= 5
+    prob += pulp.lpSum(xi[pid] for pid in fw) >= 1
+    prob += pulp.lpSum(xi[pid] for pid in fw) <= 3
+
+    prob += pulp.lpSum(cap.values()) == 1
+    for pid in squad_ids:
+        prob += cap[pid] <= xi[pid]
+
+    prob += pulp.lpSum(xp_lookup.get(pid, 0.0) * xi[pid] for pid in squad_ids) + pulp.lpSum(
+        xp_lookup.get(pid, 0.0) * cap[pid] for pid in squad_ids
+    )
+    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    if prob.status != pulp.constants.LpStatusOptimal:
+        raise RuntimeError(f"XI selection failed: {pulp.LpStatus[prob.status]}")
+
+    xi_ids = sorted([pid for pid in squad_ids if pulp.value(xi[pid]) > 0.5])
+    cap_id = next(pid for pid in squad_ids if pulp.value(cap[pid]) > 0.5)
+    return xi_ids, int(cap_id)
+
+
+def _score_week(
+    actual_by_gw: dict[int, pd.DataFrame],
+    gw: int,
+    xi_ids: list[int],
+    captain_id: int,
+) -> tuple[float, float, float]:
+    """Return (xi_points, captain_points, total_points)."""
+    actual = actual_by_gw[gw]
+    xi_points = float(actual[actual["element_id"].isin(xi_ids)]["actual"].sum())
+    cap_row = actual[actual["element_id"] == captain_id]["actual"]
+    captain_points = float(cap_row.iloc[0]) if not cap_row.empty else 0.0
+    return xi_points, captain_points, xi_points + captain_points
+
+
+def _build_strategy_predictor(
+    predictor_name: str,
+    history_provider: HistoricalHistoryProvider,
+    lgbm_model_path: Path | None = None,
+    openfpl_model_dir: Path | None = None,
+):
+    if predictor_name == "heuristic":
+        return HeuristicPredictor(player_history_fn=history_provider)
+    if predictor_name == "lgbm":
+        if lgbm_model_path is None:
+            raise FileNotFoundError("lgbm predictor requested but no model path is configured.")
+        return LGBMPredictor(lgbm_model_path, player_history_fn=history_provider)
+    if predictor_name == "openfpl":
+        if openfpl_model_dir is None:
+            raise FileNotFoundError("openfpl predictor requested but no model directory is configured.")
+        return OpenFPLPredictor(openfpl_model_dir, player_history_fn=history_provider)
+    raise ValueError(f"Unsupported predictor: {predictor_name}")
+
+
+def run_strategy_backtest(
+    seasons: list[int],
+    predictors: list[str],
+    horizons: Iterable[int],
+    start_gw: int | None = None,
+    end_gw: int | None = None,
+    output_dir: str | Path | None = None,
+    config: dict | None = None,
+) -> StrategyBacktestOutputs:
+    """Backtest full weekly transfer strategy with different prediction horizons."""
+    cfg = config or load_config()
+    output_root = Path(output_dir) if output_dir else PROJECT_ROOT / "data" / "backtests"
+    run_id = datetime.now().strftime("strategy_%Y%m%d_%H%M%S")
+    out_dir = output_root / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    predictors = [p.lower() for p in predictors]
+    allowed = {"heuristic", "lgbm", "openfpl"}
+    unknown = set(predictors).difference(allowed)
+    if unknown:
+        raise ValueError(f"Unknown predictors: {sorted(unknown)}")
+
+    horizon_list = sorted({int(h) for h in horizons})
+    if not horizon_list or any(h <= 0 for h in horizon_list):
+        raise ValueError("horizons must contain positive integers.")
+
+    pred_cfg = cfg.get("predictor", {})
+    lgbm_model_path = None
+    if "lgbm" in predictors:
+        model_path = Path(pred_cfg.get("lgbm_model_path", "data/models/lgbm_xp.txt"))
+        if not model_path.is_absolute():
+            model_path = PROJECT_ROOT / model_path
+        if not model_path.exists():
+            raise FileNotFoundError(f"LightGBM model not found at {model_path}")
+        lgbm_model_path = model_path
+
+    openfpl_model_dir = None
+    if "openfpl" in predictors:
+        model_dir = Path(pred_cfg.get("openfpl_model_dir", "data/models/openfpl"))
+        if not model_dir.is_absolute():
+            model_dir = PROJECT_ROOT / model_dir
+        if not model_dir.exists():
+            raise FileNotFoundError(f"OpenFPL model directory not found at {model_dir}")
+        openfpl_model_dir = model_dir
+
+    opt_cfg = cfg["optimizer"]
+    squad_cfg = cfg["squad"]
+    transfer_cost = int(opt_cfg["transfer_cost"])
+    decay = float(opt_cfg["decay"])
+    max_ft = int(opt_cfg["max_free_transfers"])
+    composition = squad_cfg["composition"]
+    max_per_team = int(squad_cfg["max_per_team"])
+
+    by_gw_rows: list[dict] = []
+
+    for season in seasons:
+        fpl_hist = load_fpl_historical_season(int(season))
+        players = load_fpl_players_season(int(season))
+        players_df = _normalize_players(players)
+        fpl_hist, players_df = _coerce_team_columns(fpl_hist, players_df, int(season))
+
+        active_ids = set(fpl_hist["element_id"].unique())
+        players_df = players_df[players_df["element_id"].isin(active_ids)].copy()
+        fixtures_full = build_fixtures_from_history(fpl_hist)
+
+        gws = sorted({int(g) for g in fpl_hist["gw"].dropna().unique()})
+        if not gws:
+            logger.warning("No gameweeks found for season %s", season)
+            continue
+        start = start_gw or min(gws)
+        end = end_gw or max(gws)
+        if start < min(gws):
+            start = min(gws)
+        if end > max(gws):
+            end = max(gws)
+        if start > end:
+            raise ValueError(f"Invalid GW range for season {season}: start={start}, end={end}")
+
+        actual_by_gw = {
+            gw: fpl_hist[fpl_hist["gw"] == gw][["element_id", "fpl_points"]].rename(
+                columns={"fpl_points": "actual"}
+            )
+            for gw in range(start, end + 1)
+        }
+
+        # Predictors rely on round/total_points naming.
+        hist_for_predictor = fpl_hist.rename(columns={"gw": "round", "fpl_points": "total_points"}).copy()
+        history_provider = HistoricalHistoryProvider(hist_for_predictor)
+
+        for predictor_name in predictors:
+            predictor = _build_strategy_predictor(
+                predictor_name,
+                history_provider=history_provider,
+                lgbm_model_path=lgbm_model_path,
+                openfpl_model_dir=openfpl_model_dir,
+            )
+            logger.info("Strategy backtest season=%s predictor=%s", season, predictor_name)
+
+            for horizon in horizon_list:
+                logger.info("  Running horizon=%d", horizon)
+
+                history_provider.set_gw(start)
+                fx_asof = _mask_future_fixture_scores(fixtures_full, start)
+                xp_start = predictor.predict(players_df, fx_asof, start, horizon)
+
+                squad_ids, bank = _select_initial_squad(
+                    players_df=players_df,
+                    xp_df=xp_start,
+                    gw_start=start,
+                    horizon=horizon,
+                    decay=decay,
+                    budget=1000,
+                    composition=composition,
+                    max_per_team=max_per_team,
+                )
+                xi_start, cap_start = _pick_xi_and_captain(
+                    squad_ids=squad_ids,
+                    players_df=players_df,
+                    xp_df=xp_start,
+                    gameweek=start,
+                )
+                xi_pts, cap_pts, raw_pts = _score_week(actual_by_gw, start, xi_start, cap_start)
+                by_gw_rows.append(
+                    {
+                        "season": season,
+                        "predictor": predictor_name,
+                        "horizon": horizon,
+                        "gw": start,
+                        "raw_points": raw_pts,
+                        "hit_points": 0,
+                        "net_points": raw_pts,
+                        "xi_points": xi_pts,
+                        "captain_points": cap_pts,
+                        "num_transfers": 0,
+                        "paid_transfers": 0,
+                    }
+                )
+
+                current_squad = set(squad_ids)
+                price_lookup = (
+                    players_df.set_index("element_id")["now_cost"].to_dict()
+                    if "now_cost" in players_df.columns
+                    else {}
+                )
+                ft_balance = min(max_ft, 2)
+
+                for gw in range(start + 1, end + 1):
+                    history_provider.set_gw(gw)
+                    fx_asof = _mask_future_fixture_scores(fixtures_full, gw)
+                    xp_df = predictor.predict(players_df, fx_asof, gw, horizon)
+
+                    bank = int(max(0, 1000 - sum(int(price_lookup.get(pid, 0)) for pid in current_squad)))
+                    user_state = UserState(
+                        squad=[
+                            {
+                                "element_id": int(pid),
+                                "purchase_price": int(price_lookup.get(pid, 0)),
+                                "selling_price": int(price_lookup.get(pid, 0)),
+                            }
+                            for pid in sorted(current_squad)
+                        ],
+                        bank=bank,
+                        ft_balance=ft_balance,
+                    )
+
+                    solver = MPOSolver(
+                        horizon=horizon,
+                        decay=decay,
+                        transfer_cost=transfer_cost,
+                        max_free_transfers=max_ft,
+                        composition=composition,
+                        max_per_team=max_per_team,
+                    )
+                    plan = solver.solve(players_df, xp_df, user_state, current_gw=gw)
+                    week_plan = plan[0]
+                    current_squad = set(int(pid) for pid in week_plan["squad"])
+
+                    xi_pts, cap_pts, raw_pts = _score_week(
+                        actual_by_gw,
+                        gw,
+                        [int(pid) for pid in week_plan["starting_xi"]],
+                        int(week_plan["captain"]),
+                    )
+                    hit_points = int(week_plan["paid_transfers"]) * transfer_cost
+                    net_points = raw_pts - hit_points
+                    by_gw_rows.append(
+                        {
+                            "season": season,
+                            "predictor": predictor_name,
+                            "horizon": horizon,
+                            "gw": gw,
+                            "raw_points": raw_pts,
+                            "hit_points": hit_points,
+                            "net_points": net_points,
+                            "xi_points": xi_pts,
+                            "captain_points": cap_pts,
+                            "num_transfers": int(week_plan["num_transfers"]),
+                            "paid_transfers": int(week_plan["paid_transfers"]),
+                        }
+                    )
+
+                    if int(week_plan["num_transfers"]) == 0:
+                        ft_balance = min(max_ft, ft_balance + 1)
+                    else:
+                        ft_balance = 1
+
+    by_gw_df = pd.DataFrame(by_gw_rows)
+    if by_gw_df.empty:
+        raise RuntimeError("Strategy backtest produced no results.")
+
+    summary = (
+        by_gw_df.groupby(["season", "predictor", "horizon"], as_index=False)
+        .agg(
+            gws=("gw", "nunique"),
+            total_raw_points=("raw_points", "sum"),
+            total_hit_points=("hit_points", "sum"),
+            total_net_points=("net_points", "sum"),
+            avg_net_points=("net_points", "mean"),
+            total_transfers=("num_transfers", "sum"),
+            total_paid_transfers=("paid_transfers", "sum"),
+        )
+        .sort_values(["season", "predictor", "horizon"])
+        .reset_index(drop=True)
+    )
+
+    summary.to_csv(out_dir / "strategy_metrics.csv", index=False)
+    by_gw_df.to_csv(out_dir / "strategy_by_gw.csv", index=False)
+    return StrategyBacktestOutputs(summary=summary, by_gw=by_gw_df, output_dir=out_dir)
+
+
 def run_backtest(
     seasons: list[int],
     predictors: list[str],
@@ -262,22 +744,7 @@ def run_backtest(
         fpl_hist = load_fpl_historical_season(int(season))
         players = load_fpl_players_season(int(season))
         players_df = _normalize_players(players)
-
-        if not pd.api.types.is_numeric_dtype(fpl_hist["team"]):
-            team_values = pd.concat([fpl_hist["team"], fpl_hist["opponent_team"]]).dropna()
-            team_names = sorted({str(t) for t in team_values})
-            team_map = {name: idx + 1 for idx, name in enumerate(team_names)}
-
-            fpl_hist = fpl_hist.copy()
-            fpl_hist["team"] = fpl_hist["team"].map(lambda x: team_map.get(str(x)))
-            fpl_hist["opponent_team"] = fpl_hist["opponent_team"].map(lambda x: team_map.get(str(x)))
-
-            if "team" in players_df.columns:
-                if not pd.api.types.is_numeric_dtype(players_df["team"]):
-                    players_df = players_df.copy()
-                    players_df["team"] = players_df["team"].map(lambda x: team_map.get(str(x)))
-                players_df = players_df[players_df["team"].notna()].copy()
-                players_df["team"] = players_df["team"].astype(int)
+        fpl_hist, players_df = _coerce_team_columns(fpl_hist, players_df, int(season))
 
         active_ids = set(fpl_hist["element_id"].unique())
         players_df = players_df[players_df["element_id"].isin(active_ids)].copy()

@@ -117,6 +117,68 @@ def backtest(
     click.echo(outputs.summary.to_string(index=False))
 
 
+@cli.command("strategy-backtest")
+@click.option("--seasons", multiple=True, type=int, help="Start years to process (e.g., 2024 2025).")
+@click.option(
+    "--predictor",
+    "predictors",
+    multiple=True,
+    type=click.Choice(["heuristic", "lgbm", "openfpl"]),
+    default=("heuristic", "lgbm", "openfpl"),
+    show_default=True,
+    help="Predictors to evaluate.",
+)
+@click.option(
+    "--horizon",
+    "horizons",
+    multiple=True,
+    type=int,
+    default=(1, 3, 5),
+    show_default=True,
+    help="Lookahead horizons to compare in weekly strategy simulation.",
+)
+@click.option("--start-gw", type=int, default=None, help="First gameweek to simulate (default: first GW in season).")
+@click.option("--end-gw", type=int, default=None, help="Last gameweek to simulate.")
+@click.option("--output-dir", default=None, help="Output directory for strategy backtest results.")
+@click.argument("extra_seasons", nargs=-1, type=int)
+def strategy_backtest(
+    seasons: tuple[int, ...],
+    predictors: tuple[str, ...],
+    horizons: tuple[int, ...],
+    start_gw: int | None,
+    end_gw: int | None,
+    output_dir: str | None,
+    extra_seasons: tuple[int, ...],
+):
+    """Simulate season strategy: build GW1 squad, then re-solve weekly."""
+    from fpl.backtest import run_strategy_backtest
+
+    cfg = load_config()
+    season_list = list(seasons) + list(extra_seasons)
+    if not season_list:
+        season_list = cfg.get("understat", {}).get("seasons", [])
+    if season_list:
+        seen = set()
+        season_list = [s for s in season_list if not (s in seen or seen.add(s))]
+    if not season_list:
+        raise click.ClickException("No seasons provided. Use --seasons or set understat.seasons in config.yaml.")
+
+    click.echo("Running strategy backtest...")
+    outputs = run_strategy_backtest(
+        seasons=season_list,
+        predictors=list(predictors),
+        horizons=list(horizons),
+        start_gw=start_gw,
+        end_gw=end_gw,
+        output_dir=output_dir,
+        config=cfg,
+    )
+
+    click.echo(f"Strategy backtest results saved to: {outputs.output_dir}")
+    click.echo("\nSummary:")
+    click.echo(outputs.summary.to_string(index=False))
+
+
 @cli.command()
 def status():
     """Show current squad, bank balance, and free transfers."""

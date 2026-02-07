@@ -63,6 +63,44 @@ def test_enrich_with_understat_graceful_fallback(tmp_path, monkeypatch):
     assert len(result) == 2
 
 
+def test_enrich_with_understat_prefers_historical_teams(tmp_path, monkeypatch):
+    monkeypatch.setattr("fpl.config.PROJECT_ROOT", tmp_path)
+    base = tmp_path / "data"
+    (base / "fpl_historical" / "2025").mkdir(parents=True)
+    (base / "understat" / "processed" / "2025").mkdir(parents=True)
+
+    # Current teams.csv intentionally mismatched to ensure fallback would fail if chosen.
+    pd.DataFrame({"id": [1, 2], "name": ["Team One", "Team Two"]}).to_csv(
+        base / "teams.csv", index=False
+    )
+    # Historical teams.csv has correct names for season 2025.
+    pd.DataFrame({"id": [1, 2], "name": ["Arsenal", "Burnley"]}).to_csv(
+        base / "fpl_historical" / "2025" / "teams.csv", index=False
+    )
+    pd.DataFrame(
+        {
+            "team_title": ["Arsenal", "Burnley"],
+            "date": ["2025-09-01", "2025-09-01"],
+            "team_xG": [1.4, 0.8],
+            "team_xGA": [0.7, 1.2],
+            "deep": [8, 4],
+            "deep_allowed": [5, 9],
+        }
+    ).to_csv(base / "understat" / "processed" / "2025" / "team_matches.csv", index=False)
+
+    team_matches = pd.DataFrame(
+        {
+            "team": [1, 2],
+            "date": pd.to_datetime(["2025-09-01", "2025-09-01"]),
+            "gw": [5, 5],
+            "team_goals_scored": [2, 1],
+            "team_goals_conceded": [1, 2],
+        }
+    )
+    result = _enrich_with_understat_team_data(team_matches)
+    assert result["team_xG"].notna().sum() == 2
+
+
 def test_make_sample_weights_balanced_clipped_and_rescaled():
     pytest.importorskip("sklearn")
     from sklearn.utils.class_weight import compute_sample_weight

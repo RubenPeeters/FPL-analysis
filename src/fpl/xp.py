@@ -377,11 +377,6 @@ def _enrich_with_understat_team_data(team_matches: pd.DataFrame) -> pd.DataFrame
 
     data_dir = PROJECT_ROOT / "data"
     understat_dir = data_dir / "understat" / "processed"
-    teams_path = data_dir / "teams.csv"
-
-    if not teams_path.exists():
-        logger.warning("teams.csv not found — cannot map FPL teams to Understat")
-        return team_matches
 
     # Detect current season from fixture dates (Aug-May season starts in year N)
     dates = team_matches["date"].dropna()
@@ -389,6 +384,13 @@ def _enrich_with_understat_team_data(team_matches: pd.DataFrame) -> pd.DataFrame
         return team_matches
     latest_date = dates.max()
     season_start = latest_date.year if latest_date.month >= 7 else latest_date.year - 1
+
+    # Prefer season-specific historical teams for backtests, fallback to current teams.csv.
+    hist_teams_path = data_dir / "fpl_historical" / str(season_start) / "teams.csv"
+    teams_path = hist_teams_path if hist_teams_path.exists() else data_dir / "teams.csv"
+    if not teams_path.exists():
+        logger.warning("No teams mapping found at %s or %s", hist_teams_path, data_dir / "teams.csv")
+        return team_matches
 
     us_path = understat_dir / str(season_start) / "team_matches.csv"
     if not us_path.exists():

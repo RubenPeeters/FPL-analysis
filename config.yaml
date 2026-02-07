@@ -4,6 +4,7 @@ optimizer:
   horizon: 5          # Gameweeks to look ahead
   decay: 0.95         # Discount factor for future points
   transfer_cost: 4    # Points deducted per extra transfer
+  transfer_regularization: 0.0  # Extra per-transfer penalty (churn control)
   max_free_transfers: 5  # FT cap (24/25 rules)
 
 scraper:

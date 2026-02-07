@@ -98,12 +98,16 @@ def test_load_squad_parses_chip_config(tmp_path):
         "  bench_boost:\n"
         "    gw: 30\n"
         "    allowed_gws: [30, 31]\n"
+        "  wildcard: [29, 30]\n"
+        "  free_hit: 28\n"
     )
     state = load_squad(squad_path=squad_file)
     assert state.chips["triple_captain"]["available"] is True
     assert state.chips["bench_boost"]["available"] is True
     assert state.chips["bench_boost"]["forced_gw"] == 30
     assert state.chips["bench_boost"]["allowed_gws"] == [30, 31]
+    assert state.chips["wildcard"]["allowed_gws"] == [29, 30]
+    assert state.chips["free_hit"]["forced_gw"] == 28
 
 
 def test_load_squad_chip_list_form(tmp_path):

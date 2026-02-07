@@ -408,3 +408,62 @@ def test_solver_forced_bench_boost_week():
     solver = MPOSolver(horizon=2, decay=0.95)
     plan = solver.solve(players_df, xp_df, user_state, 10)
     assert plan[0]["chip"] == "bench_boost"
+
+
+def test_solver_forced_wildcard_waives_hits():
+    """Forced wildcard week should incur zero paid transfers despite many moves."""
+    players_df, squad_ids, user_state = _make_test_data()
+    user_state = UserState(
+        squad=user_state.squad,
+        bank=user_state.bank,
+        ft_balance=1,
+        chips={"wildcard": {"available": True, "forced_gw": 10}},
+    )
+
+    # Strongly favor non-squad players in GW10 to force heavy turnover.
+    non_squad_ids = [pid for pid in players_df["element_id"] if pid not in set(squad_ids)]
+    xp_overrides = {pid: 10.0 for pid in non_squad_ids}
+    xp_df = _make_xp_df(players_df, gw=10, horizon=1, xp_overrides=xp_overrides)
+
+    solver = MPOSolver(horizon=1, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+    week = plan[0]
+    assert week["chip"] == "wildcard"
+    assert week["num_transfers"] >= 1
+    assert week["paid_transfers"] == 0
+
+
+def test_solver_forced_free_hit_reverts_next_week():
+    """Free Hit should allow a temporary squad that reverts in the following GW."""
+    players_df, squad_ids, user_state = _make_test_data()
+    initial_squad = set(squad_ids)
+    user_state = UserState(
+        squad=user_state.squad,
+        bank=user_state.bank,
+        ft_balance=1,
+        chips={"free_hit": {"available": True, "forced_gw": 10}},
+    )
+
+    # GW10 favors non-squad players; GW11 favors original squad.
+    xp_rows = []
+    for _, p in players_df.iterrows():
+        pid = int(p["element_id"])
+        in_initial = pid in initial_squad
+        xp_rows.append({
+            "element_id": pid,
+            "event_id": 10,
+            "xp": 0.1 if in_initial else 10.0,
+        })
+        xp_rows.append({
+            "element_id": pid,
+            "event_id": 11,
+            "xp": 10.0 if in_initial else 0.1,
+        })
+    xp_df = pd.DataFrame(xp_rows)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    assert plan[0]["chip"] == "free_hit"
+    assert set(plan[1]["squad"]) == initial_squad
+    assert plan[0]["paid_transfers"] == 0

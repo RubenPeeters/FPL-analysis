@@ -49,6 +49,46 @@ def _release_lock(lock_path: Path) -> None:
         lock_path.unlink()
 
 
+def _verify_xgboost_gpu_runtime() -> None:
+    """Fail fast if XGBoost cannot actually train on CUDA."""
+    import json
+
+    import numpy as np
+    from xgboost import XGBRegressor
+
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(512, 16)).astype("float32")
+    y = rng.normal(size=(512,)).astype("float32")
+
+    model = XGBRegressor(
+        n_estimators=8,
+        learning_rate=0.1,
+        max_depth=3,
+        tree_method="hist",
+        device="cuda",
+        objective="reg:squarederror",
+        verbosity=0,
+        n_jobs=1,
+    )
+    model.fit(X, y)
+
+    cfg = json.loads(model.get_booster().save_config())
+    actual_device = (
+        cfg.get("learner", {})
+        .get("generic_param", {})
+        .get("device", "")
+        .lower()
+    )
+    if not actual_device.startswith("cuda"):
+        raise SystemExit(
+            "--gpu was requested but XGBoost fell back to CPU. "
+            "Verify CUDA runtime visibility in WSL (driver + CUDA libs) and retry.\n"
+            "Quick checks:\n"
+            "  1) nvidia-smi\n"
+            "  2) python -c \"import xgboost as xgb; print(xgb.build_info().get('USE_CUDA'))\""
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train OpenFPL models.")
     parser.add_argument("--seasons", nargs="*", type=int, help="Seasons to use (default: config).")
@@ -74,6 +114,11 @@ def main() -> None:
         default=1,
         help="Max parallel jobs for model training (default: 1).",
     )
+    parser.add_argument(
+        "--gpu",
+        action="store_true",
+        help="Use GPU (CUDA) for XGBoost training. Requires CUDA-capable GPU.",
+    )
     args = parser.parse_args()
 
     try:
@@ -85,6 +130,11 @@ def main() -> None:
             "OpenFPL training dependencies are missing. "
             "Install with: uv pip install 'fpl-analysis[openfpl]'"
         ) from exc
+
+    if args.gpu:
+        logger.info("Running XGBoost CUDA preflight check...")
+        _verify_xgboost_gpu_runtime()
+        logger.info("CUDA preflight passed: XGBoost is using GPU.")
 
     cfg = load_config()
     seasons = args.seasons or cfg.get("understat", {}).get("seasons", [])
@@ -131,13 +181,14 @@ def main() -> None:
             positions = [inv[p] for p in args.positions]
 
         logger.info(
-            "Training config: positions=%s n_search=%d k_best=%d n_splits=%d n_jobs=%d skip_existing=%s",
+            "Training config: positions=%s n_search=%d k_best=%d n_splits=%d n_jobs=%d skip_existing=%s gpu=%s",
             args.positions or list(POSITION_NAMES.values()),
             args.n_search,
             args.k_best,
             args.n_splits,
             args.n_jobs,
             args.skip_existing,
+            args.gpu,
         )
 
         train_openfpl_models(
@@ -150,7 +201,36 @@ def main() -> None:
             positions=positions,
             skip_existing=args.skip_existing,
             n_jobs=args.n_jobs,
+            use_gpu=args.gpu,
         )
+
+        # Post-train verification: check each bundle has expected model count
+        import json
+
+        expected_n_models = args.k_best * args.n_splits
+        failed: list[str] = []
+        for json_path in sorted(output_dir.glob("*.json")):
+            meta = json.loads(json_path.read_text())
+            actual = meta.get("n_models", 0)
+            pos_label = json_path.stem
+            if actual != expected_n_models:
+                logger.error(
+                    "VERIFICATION FAILED: %s has n_models=%d, expected %d (k_best=%d × n_splits=%d)",
+                    pos_label, actual, expected_n_models, args.k_best, args.n_splits,
+                )
+                failed.append(pos_label)
+            else:
+                rf = meta.get("rf_count", "?")
+                xgb = meta.get("xgb_count", "?")
+                logger.info(
+                    "Verified %s: n_models=%d (rf=%s, xgb=%s)",
+                    pos_label, actual, rf, xgb,
+                )
+        if failed:
+            raise SystemExit(
+                "Post-train verification failed for: "
+                + ", ".join(sorted(failed))
+            )
     finally:
         _release_lock(lock_path)
         logger.info("OpenFPL training finished (pid=%s)", os.getpid())

@@ -84,6 +84,7 @@ class MPOSolver:
         horizon: int = 5,
         decay: float = 0.95,
         transfer_cost: int = 4,
+        transfer_regularization: float = 0.0,
         max_free_transfers: int = 5,
         composition: dict[str, int] | None = None,
         max_per_team: int = 3,
@@ -91,6 +92,7 @@ class MPOSolver:
         self.horizon = horizon
         self.decay = decay
         self.transfer_cost = transfer_cost
+        self.transfer_regularization = transfer_regularization
         self.max_ft = max_free_transfers
         self.composition = composition or {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}
         self.max_per_team = max_per_team
@@ -129,6 +131,7 @@ class MPOSolver:
                      len(player_ids), len(weeks), weeks[0], weeks[-1])
         logger.info("Decay=%.2f, transfer_cost=%dpts, max_FT=%d",
                      self.decay, self.transfer_cost, self.max_ft)
+        logger.info("Transfer regularization: %.4f", self.transfer_regularization)
         logger.info("Current squad (%d players): %s",
                      len(current_squad_ids),
                      ", ".join(name_map.get(p, str(p)) for p in sorted(current_squad_ids)))
@@ -140,12 +143,22 @@ class MPOSolver:
         bb_available, bb_forced_gw, bb_allowed = _resolve_chip_policy(
             user_state, "bench_boost", weeks
         )
+        wc_available, wc_forced_gw, wc_allowed = _resolve_chip_policy(
+            user_state, "wildcard", weeks
+        )
+        fh_available, fh_forced_gw, fh_allowed = _resolve_chip_policy(
+            user_state, "free_hit", weeks
+        )
         logger.info(
-            "Chip policy | TC: %s%s | BB: %s%s",
+            "Chip policy | TC: %s%s | BB: %s%s | WC: %s%s | FH: %s%s",
             f"on ({sorted(tc_allowed)})" if tc_available else "off",
             f", forced GW{tc_forced_gw}" if tc_forced_gw is not None else "",
             f"on ({sorted(bb_allowed)})" if bb_available else "off",
             f", forced GW{bb_forced_gw}" if bb_forced_gw is not None else "",
+            f"on ({sorted(wc_allowed)})" if wc_available else "off",
+            f", forced GW{wc_forced_gw}" if wc_forced_gw is not None else "",
+            f"on ({sorted(fh_allowed)})" if fh_available else "off",
+            f", forced GW{fh_forced_gw}" if fh_forced_gw is not None else "",
         )
 
         # Purchase prices for currently owned players
@@ -215,15 +228,20 @@ class MPOSolver:
 
         # ft_available[w] = free transfers available at start of week w
         ft_avail = {}
+        # ft_is_max[w] = 1 iff ft_available[w] == max_ft
+        ft_is_max = {}
         # did_transfer[w] = 1 if any transfer was made in week w (for FT rollover logic)
         did_transfer = {}
         for w in weeks:
             ft_avail[w] = pulp.LpVariable(f"ft_{w}", lowBound=1, upBound=self.max_ft, cat="Integer")
+            ft_is_max[w] = pulp.LpVariable(f"ft_max_{w}", cat="Binary")
             did_transfer[w] = pulp.LpVariable(f"didtrans_{w}", cat="Binary")
 
         # Chip usage variables
         use_tc = {w: pulp.LpVariable(f"use_tc_{w}", cat="Binary") for w in weeks}
         use_bb = {w: pulp.LpVariable(f"use_bb_{w}", cat="Binary") for w in weeks}
+        use_wc = {w: pulp.LpVariable(f"use_wc_{w}", cat="Binary") for w in weeks}
+        use_fh = {w: pulp.LpVariable(f"use_fh_{w}", cat="Binary") for w in weeks}
 
         # --- Objective function ---
         # Maximize discounted expected points:
@@ -241,38 +259,33 @@ class MPOSolver:
                     obj.append(gamma_w * 0.1 * xp_val * is_vc[p, w])         # VC tiebreaker
             # Transfer penalty
             obj.append(-gamma_w * self.transfer_cost * paid_transfers[w])
+            # Transfer regularization (optional) + tiny tie-break penalty.
+            obj.append(-gamma_w * (self.transfer_regularization + 1e-6) * num_transfers[w])
 
         prob += pulp.lpSum(obj)
 
         # --- Chip constraints ---
         # At most one of each chip in horizon, optionally forced to a specific GW.
-        if tc_available:
-            prob += (
-                pulp.lpSum(use_tc[w] for w in weeks) <= 1,
-                "tc_once",
-            )
-            for w in weeks:
-                if w not in tc_allowed:
-                    prob += (use_tc[w] == 0, f"tc_not_allowed_{w}")
-            if tc_forced_gw is not None:
-                prob += (use_tc[tc_forced_gw] == 1, f"tc_forced_{tc_forced_gw}")
-        else:
-            for w in weeks:
-                prob += (use_tc[w] == 0, f"tc_disabled_{w}")
-
-        if bb_available:
-            prob += (
-                pulp.lpSum(use_bb[w] for w in weeks) <= 1,
-                "bb_once",
-            )
-            for w in weeks:
-                if w not in bb_allowed:
-                    prob += (use_bb[w] == 0, f"bb_not_allowed_{w}")
-            if bb_forced_gw is not None:
-                prob += (use_bb[bb_forced_gw] == 1, f"bb_forced_{bb_forced_gw}")
-        else:
-            for w in weeks:
-                prob += (use_bb[w] == 0, f"bb_disabled_{w}")
+        chip_specs = [
+            ("tc", use_tc, tc_available, tc_allowed, tc_forced_gw),
+            ("bb", use_bb, bb_available, bb_allowed, bb_forced_gw),
+            ("wc", use_wc, wc_available, wc_allowed, wc_forced_gw),
+            ("fh", use_fh, fh_available, fh_allowed, fh_forced_gw),
+        ]
+        for chip_tag, use_chip, is_available, allowed_gws, forced_gw in chip_specs:
+            if is_available:
+                prob += (
+                    pulp.lpSum(use_chip[w] for w in weeks) <= 1,
+                    f"{chip_tag}_once",
+                )
+                for w in weeks:
+                    if w not in allowed_gws:
+                        prob += (use_chip[w] == 0, f"{chip_tag}_not_allowed_{w}")
+                if forced_gw is not None:
+                    prob += (use_chip[forced_gw] == 1, f"{chip_tag}_forced_{forced_gw}")
+            else:
+                for w in weeks:
+                    prob += (use_chip[w] == 0, f"{chip_tag}_disabled_{w}")
 
         # --- Constraints ---
         for w in weeks:
@@ -280,7 +293,7 @@ class MPOSolver:
 
             # 0. Cannot play more than one chip in the same week
             prob += (
-                use_tc[w] + use_bb[w] <= 1,
+                use_tc[w] + use_bb[w] + use_wc[w] + use_fh[w] <= 1,
                 f"one_chip_max_{w}",
             )
 
@@ -325,9 +338,31 @@ class MPOSolver:
                     )
                 else:
                     prev_w = weeks[w_idx - 1]
+                    flow_rhs = t_in[p, w] - t_out[p, w]
+                    # Standard flow (no Free Hit in previous week): compare against previous week squad.
+                    expr_std = x[p, w] - x[p, prev_w] - flow_rhs
                     prob += (
-                        x[p, w] - x[p, prev_w] == t_in[p, w] - t_out[p, w],
-                        f"flow_{p}_{w}",
+                        expr_std <= 2 * use_fh[prev_w],
+                        f"flow_std_upper_{p}_{w}",
+                    )
+                    prob += (
+                        expr_std >= -2 * use_fh[prev_w],
+                        f"flow_std_lower_{p}_{w}",
+                    )
+                    # Free Hit previous week: squad state reverts to pre-chip baseline.
+                    if w_idx == 1:
+                        base_prev = 1 if p in current_squad_ids else 0
+                    else:
+                        prev_prev_w = weeks[w_idx - 2]
+                        base_prev = x[p, prev_prev_w]
+                    expr_fh = x[p, w] - base_prev - flow_rhs
+                    prob += (
+                        expr_fh <= 2 * (1 - use_fh[prev_w]),
+                        f"flow_fh_upper_{p}_{w}",
+                    )
+                    prob += (
+                        expr_fh >= -2 * (1 - use_fh[prev_w]),
+                        f"flow_fh_lower_{p}_{w}",
                     )
 
                 # Can't buy and sell same player in same week
@@ -352,6 +387,15 @@ class MPOSolver:
                 num_transfers[w] >= did_transfer[w],
                 f"did_trans_lower_{w}",
             )
+            # Wildcard / Free Hit require at least one transfer action in their week.
+            prob += (
+                num_transfers[w] >= use_wc[w],
+                f"wc_requires_transfer_{w}",
+            )
+            prob += (
+                num_transfers[w] >= use_fh[w],
+                f"fh_requires_transfer_{w}",
+            )
 
             # 7. Free transfer accumulation
             if w_idx == 0:
@@ -361,42 +405,47 @@ class MPOSolver:
                 )
             else:
                 prev_w = weeks[w_idx - 1]
-                # If no transfers last week: ft rolls over (+1, capped at max_ft)
-                # If transfers last week: ft resets to 1
-                # Linearized: ft[w] = min(ft[w-1] + 1, max_ft) if did_transfer[w-1]=0
-                #             ft[w] = 1 if did_transfer[w-1]=1
-                # => ft[w] <= max_ft
-                # => ft[w] >= 1
-                # => ft[w] <= ft[w-1] + 1 - did_transfer[w-1] * max_ft
-                #    (if did_transfer=1, ft[w] <= ft[w-1]+1-max_ft, which is <=1 when ft<=max_ft)
-                # => ft[w] >= ft[w-1] + 1 - did_transfer[w-1] * (max_ft)
-                #    Nah, let's use a cleaner formulation.
-
-                # Use auxiliary: rolled_ft[w] = ft[w-1] + 1 if no transfer, else 1
-                # ft[w] = 1 * did_transfer[w-1] + min(ft[w-1]+1, max_ft) * (1-did_transfer[w-1])
-                # Linearize with big-M:
-                # ft[w] >= 1
-                # ft[w] <= max_ft
-                # ft[w] <= ft_avail[prev_w] + 1 - did_transfer[prev_w] * (self.max_ft)
-                #   ^ when did_transfer=0: ft[w] <= ft[prev]+1 (rollover)
-                #   ^ when did_transfer=1: ft[w] <= ft[prev]+1-max_ft <= 1
-                # ft[w] >= ft_avail[prev_w] + 1 - did_transfer[prev_w] * (self.max_ft + 1)
-                #   ^ when did_transfer=0: ft[w] >= ft[prev]+1 (forces equality with upper bound)
-                #   ^ when did_transfer=1: ft[w] >= ft[prev]+1 - max_ft - 1 (non-binding, always true)
-
+                # If previous week had transfers: FT resets to 1.
                 prob += (
-                    ft_avail[w] <= ft_avail[prev_w] + 1 - did_transfer[prev_w] * self.max_ft,
+                    ft_avail[w] <= 1 + (1 - did_transfer[prev_w]) * (self.max_ft - 1),
+                    f"ft_reset_after_transfer_{w}",
+                )
+                # If previous week had no transfers: FT increments by 1 (capped at max_ft).
+                prob += (
+                    ft_avail[w] <= ft_avail[prev_w] + 1,
                     f"ft_rollover_upper_{w}",
                 )
                 prob += (
-                    ft_avail[w] >= ft_avail[prev_w] + 1 - did_transfer[prev_w] * (self.max_ft + 1),
+                    ft_avail[w] >= (
+                        ft_avail[prev_w] + 1 - ft_is_max[prev_w] - did_transfer[prev_w] * self.max_ft
+                    ),
                     f"ft_rollover_lower_{w}",
                 )
 
-            # 8. Paid transfers = max(0, num_transfers - ft_available)
+            # Link helper binary to ft value: ft_is_max[w] = 1 iff ft_avail[w] == max_ft.
             prob += (
-                paid_transfers[w] >= num_transfers[w] - ft_avail[w],
+                ft_avail[w] >= self.max_ft * ft_is_max[w],
+                f"ft_is_max_lower_{w}",
+            )
+            prob += (
+                ft_avail[w] <= (self.max_ft - 1) + ft_is_max[w],
+                f"ft_is_max_upper_{w}",
+            )
+
+            # 8. Paid transfers = max(0, num_transfers - ft_available),
+            # except Wildcard/Free Hit weeks where transfer hits are waived.
+            prob += (
+                paid_transfers[w] >= num_transfers[w] - ft_avail[w] - M * (use_wc[w] + use_fh[w]),
                 f"paid_trans_{w}",
+            )
+            # Wildcard and Free Hit waive transfer-hit penalties in the chip week.
+            prob += (
+                paid_transfers[w] <= M * (1 - use_wc[w]),
+                f"paid_trans_wc_cap_{w}",
+            )
+            prob += (
+                paid_transfers[w] <= M * (1 - use_fh[w]),
+                f"paid_trans_fh_cap_{w}",
             )
 
             # 9. Budget constraint
@@ -529,21 +578,30 @@ class MPOSolver:
         # --- Extract results ---
         logger.info("--- Results per GW ---")
         plan = []
-        prev_squad = current_squad_ids.copy()
         for w in weeks:
             squad_w = {p for p in player_ids if pulp.value(x[p, w]) > 0.5}
             xi_w = {p for p in player_ids if pulp.value(in_xi[p, w]) > 0.5}
             bench_w = {p for p in player_ids if pulp.value(on_bench[p, w]) > 0.5}
             captain_w = next(p for p in player_ids if pulp.value(is_captain[p, w]) > 0.5)
             vc_w = next(p for p in player_ids if pulp.value(is_vc[p, w]) > 0.5)
-            transfers_in = squad_w - prev_squad
-            transfers_out = prev_squad - squad_w
+            transfers_in = {p for p in player_ids if pulp.value(t_in[p, w]) > 0.5}
+            transfers_out = {p for p in player_ids if pulp.value(t_out[p, w]) > 0.5}
             ft_used = int(round(pulp.value(num_transfers[w])))
             paid = int(round(pulp.value(paid_transfers[w])))
             ft = int(round(pulp.value(ft_avail[w])))
             tc_active = pulp.value(use_tc[w]) > 0.5
             bb_active = pulp.value(use_bb[w]) > 0.5
-            chip_w = "triple_captain" if tc_active else ("bench_boost" if bb_active else None)
+            wc_active = pulp.value(use_wc[w]) > 0.5
+            fh_active = pulp.value(use_fh[w]) > 0.5
+            chip_w = None
+            if tc_active:
+                chip_w = "triple_captain"
+            elif bb_active:
+                chip_w = "bench_boost"
+            elif wc_active:
+                chip_w = "wildcard"
+            elif fh_active:
+                chip_w = "free_hit"
 
             bench_gk = next(
                 (p for p in bench_w if player_info[p]["element_type"] == 1),
@@ -603,7 +661,6 @@ class MPOSolver:
                 "paid_transfers": paid,
                 "ft_available": ft,
             })
-            prev_squad = squad_w
 
         return plan
 

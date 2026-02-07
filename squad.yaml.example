@@ -6,7 +6,7 @@
 bank: 15              # Money in the bank (£0.1m units)
 ft_balance: 2         # Free transfers available
 
-# Optional chip planning (supported: triple_captain, bench_boost)
+# Optional chip planning (supported: triple_captain, bench_boost, wildcard, free_hit)
 # Value forms:
 # - true/false: chip available, solver chooses GW in horizon
 # - 30: force chip in GW30
@@ -15,6 +15,8 @@ ft_balance: 2         # Free transfers available
 # chips:
 #   triple_captain: true
 #   bench_boost: 30
+#   wildcard: [29, 30]
+#   free_hit: 31
 
 players:
   # Goalkeepers (2)

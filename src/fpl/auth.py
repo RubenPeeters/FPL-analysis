@@ -14,7 +14,7 @@ from fpl.models import UserState
 logger = logging.getLogger(__name__)
 
 SQUAD_FILE = PROJECT_ROOT / "squad.yaml"
-SUPPORTED_CHIPS = {"triple_captain", "bench_boost"}
+SUPPORTED_CHIPS = {"triple_captain", "bench_boost", "wildcard", "free_hit"}
 
 
 def _normalize_chip_config(raw_chips: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -79,7 +79,7 @@ def load_squad(squad_path: Path | None = None, players_df=None) -> UserState:
     Expected format in squad.yaml:
         bank: 15          # £0.1m units (e.g., 15 = £1.5m)
         ft_balance: 2     # Free transfers available
-        chips:            # optional (supported: triple_captain, bench_boost)
+        chips:            # optional (supported: triple_captain, bench_boost, wildcard, free_hit)
           triple_captain: true        # available, solver chooses GW in horizon
           bench_boost: 30             # force chip in GW30
         players:

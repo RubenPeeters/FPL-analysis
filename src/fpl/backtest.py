@@ -36,6 +36,16 @@ class StrategyBacktestOutputs:
     output_dir: Path
 
 
+@dataclass
+class ComparisonReportOutputs:
+    comparison: pd.DataFrame
+    backtest_summary: pd.DataFrame
+    strategy_summary: pd.DataFrame
+    output_dir: Path
+    backtest_output_dir: Path
+    strategy_output_dir: Path
+
+
 def build_fixtures_from_history(fpl_hist: pd.DataFrame) -> pd.DataFrame:
     required = {"gw", "team", "opponent_team", "was_home"}
     missing = required.difference(fpl_hist.columns)
@@ -190,6 +200,30 @@ def _coerce_team_columns(
         players = players[players["team"].notna()].copy()
         players["team"] = players["team"].astype(int)
     return hist, players
+
+
+def _validate_team_domains(
+    fpl_hist: pd.DataFrame, players_df: pd.DataFrame, season: int
+) -> None:
+    """Assert all team IDs are in the valid EPL range (1..20) after coercion."""
+    valid = set(range(1, 21))
+    bad: list[str] = []
+    for col in ("team", "opponent_team"):
+        if col in fpl_hist.columns:
+            ids = set(fpl_hist[col].dropna().astype(int).unique())
+            invalid = ids - valid
+            if invalid:
+                bad.append(f"hist[{col}]: {sorted(invalid)}")
+    if "team" in players_df.columns:
+        ids = set(players_df["team"].dropna().astype(int).unique())
+        invalid = ids - valid
+        if invalid:
+            bad.append(f"players[team]: {sorted(invalid)}")
+    if bad:
+        raise ValueError(
+            f"Season {season}: team IDs outside valid range 1..20 after coercion: "
+            + "; ".join(bad)
+        )
 
 
 class HistoricalHistoryProvider:
@@ -470,6 +504,7 @@ def run_strategy_backtest(
     seasons: list[int],
     predictors: list[str],
     horizons: Iterable[int],
+    transfer_regularizations: Iterable[float] | None = None,
     start_gw: int | None = None,
     end_gw: int | None = None,
     output_dir: str | Path | None = None,
@@ -516,8 +551,18 @@ def run_strategy_backtest(
     transfer_cost = int(opt_cfg["transfer_cost"])
     decay = float(opt_cfg["decay"])
     max_ft = int(opt_cfg["max_free_transfers"])
+    default_transfer_regularization = float(opt_cfg.get("transfer_regularization", 0.0))
     composition = squad_cfg["composition"]
     max_per_team = int(squad_cfg["max_per_team"])
+    reg_values = (
+        sorted({float(v) for v in transfer_regularizations})
+        if transfer_regularizations is not None
+        else [default_transfer_regularization]
+    )
+    if not reg_values:
+        reg_values = [default_transfer_regularization]
+    if any(v < 0 for v in reg_values):
+        raise ValueError("transfer_regularizations must be non-negative.")
 
     by_gw_rows: list[dict] = []
 
@@ -526,6 +571,7 @@ def run_strategy_backtest(
         players = load_fpl_players_season(int(season))
         players_df = _normalize_players(players)
         fpl_hist, players_df = _coerce_team_columns(fpl_hist, players_df, int(season))
+        _validate_team_domains(fpl_hist, players_df, int(season))
 
         active_ids = set(fpl_hist["element_id"].unique())
         players_df = players_df[players_df["element_id"].isin(active_ids)].copy()
@@ -565,119 +611,141 @@ def run_strategy_backtest(
             logger.info("Strategy backtest season=%s predictor=%s", season, predictor_name)
 
             for horizon in horizon_list:
-                logger.info("  Running horizon=%d", horizon)
-
-                history_provider.set_gw(start)
-                fx_asof = _mask_future_fixture_scores(fixtures_full, start)
-                xp_start = predictor.predict(players_df, fx_asof, start, horizon)
-
-                squad_ids, bank = _select_initial_squad(
-                    players_df=players_df,
-                    xp_df=xp_start,
-                    gw_start=start,
-                    horizon=horizon,
-                    decay=decay,
-                    budget=1000,
-                    composition=composition,
-                    max_per_team=max_per_team,
-                )
-                xi_start, cap_start = _pick_xi_and_captain(
-                    squad_ids=squad_ids,
-                    players_df=players_df,
-                    xp_df=xp_start,
-                    gameweek=start,
-                )
-                xi_pts, cap_pts, raw_pts = _score_week(actual_by_gw, start, xi_start, cap_start)
-                by_gw_rows.append(
-                    {
-                        "season": season,
-                        "predictor": predictor_name,
-                        "horizon": horizon,
-                        "gw": start,
-                        "raw_points": raw_pts,
-                        "hit_points": 0,
-                        "net_points": raw_pts,
-                        "xi_points": xi_pts,
-                        "captain_points": cap_pts,
-                        "num_transfers": 0,
-                        "paid_transfers": 0,
-                    }
-                )
-
-                current_squad = set(squad_ids)
-                price_lookup = (
-                    players_df.set_index("element_id")["now_cost"].to_dict()
-                    if "now_cost" in players_df.columns
-                    else {}
-                )
-                ft_balance = min(max_ft, 2)
-
-                for gw in range(start + 1, end + 1):
-                    history_provider.set_gw(gw)
-                    fx_asof = _mask_future_fixture_scores(fixtures_full, gw)
-                    xp_df = predictor.predict(players_df, fx_asof, gw, horizon)
-
-                    bank = int(max(0, 1000 - sum(int(price_lookup.get(pid, 0)) for pid in current_squad)))
-                    user_state = UserState(
-                        squad=[
-                            {
-                                "element_id": int(pid),
-                                "purchase_price": int(price_lookup.get(pid, 0)),
-                                "selling_price": int(price_lookup.get(pid, 0)),
-                            }
-                            for pid in sorted(current_squad)
-                        ],
-                        bank=bank,
-                        ft_balance=ft_balance,
+                for transfer_regularization in reg_values:
+                    logger.info(
+                        "  Running horizon=%d transfer_regularization=%.4f",
+                        horizon,
+                        transfer_regularization,
                     )
 
-                    solver = MPOSolver(
+                    history_provider.set_gw(start)
+                    fx_asof = _mask_future_fixture_scores(fixtures_full, start)
+                    xp_start = predictor.predict(players_df, fx_asof, start, horizon)
+
+                    squad_ids, bank = _select_initial_squad(
+                        players_df=players_df,
+                        xp_df=xp_start,
+                        gw_start=start,
                         horizon=horizon,
                         decay=decay,
-                        transfer_cost=transfer_cost,
-                        max_free_transfers=max_ft,
+                        budget=1000,
                         composition=composition,
                         max_per_team=max_per_team,
                     )
-                    plan = solver.solve(players_df, xp_df, user_state, current_gw=gw)
-                    week_plan = plan[0]
-                    current_squad = set(int(pid) for pid in week_plan["squad"])
-
-                    xi_pts, cap_pts, raw_pts = _score_week(
-                        actual_by_gw,
-                        gw,
-                        [int(pid) for pid in week_plan["starting_xi"]],
-                        int(week_plan["captain"]),
+                    xi_start, cap_start = _pick_xi_and_captain(
+                        squad_ids=squad_ids,
+                        players_df=players_df,
+                        xp_df=xp_start,
+                        gameweek=start,
                     )
-                    hit_points = int(week_plan["paid_transfers"]) * transfer_cost
-                    net_points = raw_pts - hit_points
+                    xi_pts, cap_pts, raw_pts = _score_week(actual_by_gw, start, xi_start, cap_start)
+                    # Predicted xP for starting XI decomposition
+                    _xp_lookup = xp_start.set_index("element_id")["xp"] if "xp" in xp_start.columns else pd.Series(dtype=float)
+                    _pred_xi = sum(float(_xp_lookup.get(pid, 0)) for pid in xi_start)
+                    _pred_cap = float(_xp_lookup.get(cap_start, 0))
                     by_gw_rows.append(
                         {
                             "season": season,
                             "predictor": predictor_name,
                             "horizon": horizon,
-                            "gw": gw,
+                            "transfer_regularization": transfer_regularization,
+                            "gw": start,
                             "raw_points": raw_pts,
-                            "hit_points": hit_points,
-                            "net_points": net_points,
+                            "hit_points": 0,
+                            "net_points": raw_pts,
                             "xi_points": xi_pts,
                             "captain_points": cap_pts,
-                            "num_transfers": int(week_plan["num_transfers"]),
-                            "paid_transfers": int(week_plan["paid_transfers"]),
+                            "predicted_xi_xp": round(_pred_xi, 2),
+                            "predicted_captain_xp": round(_pred_cap, 2),
+                            "prediction_error": round(xi_pts - _pred_xi, 2),
+                            "num_transfers": 0,
+                            "paid_transfers": 0,
                         }
                     )
 
-                    if int(week_plan["num_transfers"]) == 0:
-                        ft_balance = min(max_ft, ft_balance + 1)
-                    else:
-                        ft_balance = 1
+                    current_squad = set(squad_ids)
+                    price_lookup = (
+                        players_df.set_index("element_id")["now_cost"].to_dict()
+                        if "now_cost" in players_df.columns
+                        else {}
+                    )
+                    ft_balance = min(max_ft, 2)
+
+                    for gw in range(start + 1, end + 1):
+                        history_provider.set_gw(gw)
+                        fx_asof = _mask_future_fixture_scores(fixtures_full, gw)
+                        xp_df = predictor.predict(players_df, fx_asof, gw, horizon)
+
+                        bank = int(max(0, 1000 - sum(int(price_lookup.get(pid, 0)) for pid in current_squad)))
+                        user_state = UserState(
+                            squad=[
+                                {
+                                    "element_id": int(pid),
+                                    "purchase_price": int(price_lookup.get(pid, 0)),
+                                    "selling_price": int(price_lookup.get(pid, 0)),
+                                }
+                                for pid in sorted(current_squad)
+                            ],
+                            bank=bank,
+                            ft_balance=ft_balance,
+                        )
+
+                        solver = MPOSolver(
+                            horizon=horizon,
+                            decay=decay,
+                            transfer_cost=transfer_cost,
+                            transfer_regularization=transfer_regularization,
+                            max_free_transfers=max_ft,
+                            composition=composition,
+                            max_per_team=max_per_team,
+                        )
+                        plan = solver.solve(players_df, xp_df, user_state, current_gw=gw)
+                        week_plan = plan[0]
+                        current_squad = set(int(pid) for pid in week_plan["squad"])
+
+                        xi_pts, cap_pts, raw_pts = _score_week(
+                            actual_by_gw,
+                            gw,
+                            [int(pid) for pid in week_plan["starting_xi"]],
+                            int(week_plan["captain"]),
+                        )
+                        hit_points = int(week_plan["paid_transfers"]) * transfer_cost
+                        net_points = raw_pts - hit_points
+                        _xp_lookup = xp_df.set_index("element_id")["xp"] if "xp" in xp_df.columns else pd.Series(dtype=float)
+                        _xi_ids = [int(pid) for pid in week_plan["starting_xi"]]
+                        _pred_xi = sum(float(_xp_lookup.get(pid, 0)) for pid in _xi_ids)
+                        _pred_cap = float(_xp_lookup.get(int(week_plan["captain"]), 0))
+                        by_gw_rows.append(
+                            {
+                                "season": season,
+                                "predictor": predictor_name,
+                                "horizon": horizon,
+                                "transfer_regularization": transfer_regularization,
+                                "gw": gw,
+                                "raw_points": raw_pts,
+                                "hit_points": hit_points,
+                                "net_points": net_points,
+                                "xi_points": xi_pts,
+                                "captain_points": cap_pts,
+                                "predicted_xi_xp": round(_pred_xi, 2),
+                                "predicted_captain_xp": round(_pred_cap, 2),
+                                "prediction_error": round(xi_pts - _pred_xi, 2),
+                                "num_transfers": int(week_plan["num_transfers"]),
+                                "paid_transfers": int(week_plan["paid_transfers"]),
+                            }
+                        )
+
+                        if int(week_plan["num_transfers"]) == 0:
+                            ft_balance = min(max_ft, ft_balance + 1)
+                        else:
+                            ft_balance = 1
 
     by_gw_df = pd.DataFrame(by_gw_rows)
     if by_gw_df.empty:
         raise RuntimeError("Strategy backtest produced no results.")
 
     summary = (
-        by_gw_df.groupby(["season", "predictor", "horizon"], as_index=False)
+        by_gw_df.groupby(["season", "predictor", "horizon", "transfer_regularization"], as_index=False)
         .agg(
             gws=("gw", "nunique"),
             total_raw_points=("raw_points", "sum"),
@@ -686,10 +754,22 @@ def run_strategy_backtest(
             avg_net_points=("net_points", "mean"),
             total_transfers=("num_transfers", "sum"),
             total_paid_transfers=("paid_transfers", "sum"),
+            avg_prediction_error=("prediction_error", "mean"),
         )
-        .sort_values(["season", "predictor", "horizon"])
+        .sort_values(["season", "predictor", "horizon", "transfer_regularization"])
         .reset_index(drop=True)
     )
+    # Derived transfer churn diagnostics
+    summary["avg_transfers_per_gw"] = (
+        summary["total_transfers"] / summary["gws"].clip(lower=1)
+    ).round(2)
+    summary["paid_transfer_rate"] = (
+        summary["total_paid_transfers"] / summary["total_transfers"].clip(lower=1)
+    ).round(3)
+    summary["hit_roi"] = (
+        summary["total_raw_points"] / summary["total_hit_points"].clip(lower=1)
+    ).round(2)
+    summary.loc[summary["total_hit_points"] == 0, "hit_roi"] = float("inf")
 
     summary.to_csv(out_dir / "strategy_metrics.csv", index=False)
     by_gw_df.to_csv(out_dir / "strategy_by_gw.csv", index=False)
@@ -745,6 +825,7 @@ def run_backtest(
         players = load_fpl_players_season(int(season))
         players_df = _normalize_players(players)
         fpl_hist, players_df = _coerce_team_columns(fpl_hist, players_df, int(season))
+        _validate_team_domains(fpl_hist, players_df, int(season))
 
         active_ids = set(fpl_hist["element_id"].unique())
         players_df = players_df[players_df["element_id"].isin(active_ids)].copy()
@@ -859,3 +940,87 @@ def run_backtest(
     by_gw_df.to_csv(out_dir / "by_gw.csv", index=False)
 
     return BacktestOutputs(summary=summary, by_gw=by_gw_df, output_dir=out_dir)
+
+
+def run_comparison_report(
+    seasons: list[int],
+    predictors: list[str],
+    horizons: Iterable[int],
+    transfer_regularizations: Iterable[float] | None = None,
+    start_gw: int | None = None,
+    end_gw: int | None = None,
+    top_n: int = 11,
+    output_dir: str | Path | None = None,
+    config: dict | None = None,
+) -> ComparisonReportOutputs:
+    """Run both backtest modes and produce one combined comparison report."""
+    cfg = config or load_config()
+    output_root = Path(output_dir) if output_dir else PROJECT_ROOT / "data" / "backtests"
+    run_id = datetime.now().strftime("comparison_%Y%m%d_%H%M%S")
+    out_dir = output_root / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    backtest_outputs = run_backtest(
+        seasons=seasons,
+        predictors=predictors,
+        start_gw=start_gw,
+        end_gw=end_gw,
+        horizon=1,
+        top_n=top_n,
+        output_dir=out_dir / "point_backtest",
+        config=cfg,
+    )
+    strategy_outputs = run_strategy_backtest(
+        seasons=seasons,
+        predictors=predictors,
+        horizons=horizons,
+        transfer_regularizations=transfer_regularizations,
+        start_gw=start_gw,
+        end_gw=end_gw,
+        output_dir=out_dir / "strategy_backtest",
+        config=cfg,
+    )
+
+    backtest_summary = backtest_outputs.summary.rename(
+        columns={
+            "rmse": "point_rmse",
+            "mae": "point_mae",
+            "spearman": "point_spearman",
+            "top_n_points": "point_top_n_points",
+        }
+    ).copy()
+    strategy_summary = strategy_outputs.summary.copy()
+
+    comparison = (
+        strategy_summary.merge(
+            backtest_summary,
+            on=["season", "predictor"],
+            how="left",
+        )
+        .sort_values(["season", "horizon", "predictor"])
+        .reset_index(drop=True)
+    )
+    comparison["rank_net_points"] = (
+        comparison.groupby(["season", "horizon", "transfer_regularization"])["total_net_points"]
+        .rank(method="dense", ascending=False)
+        .astype(int)
+    )
+    if "point_rmse" in comparison.columns:
+        comparison["rank_point_rmse"] = (
+            comparison.groupby(["season"])["point_rmse"]
+            .rank(method="dense", ascending=True)
+            .astype(int)
+        )
+
+    comparison.to_csv(out_dir / "comparison_report.csv", index=False)
+    backtest_summary.to_csv(out_dir / "backtest_summary.csv", index=False)
+    strategy_summary.to_csv(out_dir / "strategy_summary.csv", index=False)
+
+    return ComparisonReportOutputs(
+        comparison=comparison,
+        backtest_summary=backtest_summary,
+        strategy_summary=strategy_summary,
+        output_dir=out_dir,
+        backtest_output_dir=backtest_outputs.output_dir,
+        strategy_output_dir=strategy_outputs.output_dir,
+    )

@@ -21,6 +21,9 @@ from fpl.features import ROLLING_WINDOWS
 logger = logging.getLogger(__name__)
 
 
+# Position mapping follows the FPL API: 1=GKP, 2=DEF, 3=MID, 4=FWD.
+# The paper's reference repo (daniegr/OpenFPL) does not distinguish AM;
+# attacking midfielders are mapped into MID (position code 3).
 POSITION_NAMES = {1: "gk", 2: "def", 3: "mid", 4: "fwd"}
 POSITION_BINS = {1: 2, 2: 3, 3: 4, 4: 3}
 
@@ -29,9 +32,27 @@ def _expand_rolling(prefix: str, features: Iterable[str]) -> list[str]:
     return [f"{prefix}{feat}_mean_{w}" for feat in features for w in ROLLING_WINDOWS]
 
 
-OPENFPL_TEAM_FEATURES = [
+# --- Feature classification: required (FPL API) vs optional (Understat) ---
+#
+# Required features are always available from the FPL API.  Training and
+# inference MUST fail if any required feature is absent.
+#
+# Optional features come from Understat scraping and may be missing for
+# some seasons or at live inference time.  A warning is logged but execution
+# continues.
+#
+# Feature source mapping (paper feature → local column prefix):
+#   FPL API player stats  → p_  (fpl_points, minutes, goals_scored, ...)
+#   FPL API team fixtures  → t_ / o_  (team_goals_scored, team_goals_conceded)
+#   Understat player stats → p_  (xG, xA, shots, key_passes, xGChain, xGBuildup)
+#   Understat team metrics → t_ / o_  (team_xG, team_xGA, team_deep, team_ppda, ...)
+#   Static per-fixture     → was_home, availability_bucket, league ranks
+
+REQUIRED_TEAM_FEATURES = [
     "team_goals_scored",
     "team_goals_conceded",
+]
+OPTIONAL_TEAM_FEATURES = [
     "team_xG",
     "team_xGA",
     "team_deep",
@@ -39,6 +60,7 @@ OPENFPL_TEAM_FEATURES = [
     "team_ppda_allowed",
     "team_deep_allowed",
 ]
+OPENFPL_TEAM_FEATURES = REQUIRED_TEAM_FEATURES + OPTIONAL_TEAM_FEATURES
 
 OPENFPL_OPP_FEATURES = OPENFPL_TEAM_FEATURES.copy()
 
@@ -49,7 +71,7 @@ OPENFPL_STATIC_FEATURES = [
     "opponent_team_league_rank",
 ]
 
-OPENFPL_PLAYER_FEATURES_GK = [
+REQUIRED_PLAYER_FEATURES_GK = [
     "fpl_points",
     "minutes",
     "saves",
@@ -61,8 +83,10 @@ OPENFPL_PLAYER_FEATURES_GK = [
     "bonus",
     "bps",
 ]
+OPTIONAL_PLAYER_FEATURES_GK: list[str] = []
+OPENFPL_PLAYER_FEATURES_GK = REQUIRED_PLAYER_FEATURES_GK + OPTIONAL_PLAYER_FEATURES_GK
 
-OPENFPL_PLAYER_FEATURES_OUTFIELD = [
+REQUIRED_PLAYER_FEATURES_OUTFIELD = [
     "fpl_points",
     "minutes",
     "goals_scored",
@@ -75,35 +99,71 @@ OPENFPL_PLAYER_FEATURES_OUTFIELD = [
     "influence",
     "creativity",
     "threat",
+    "bonus",
+    "bps",
+    "relevant_fpl_points",
+]
+OPTIONAL_PLAYER_FEATURES_OUTFIELD = [
     "xG",
     "xA",
     "xGChain",
     "xGBuildup",
     "shots",
     "key_passes",
-    "bonus",
-    "bps",
-    "relevant_fpl_points",
 ]
+OPENFPL_PLAYER_FEATURES_OUTFIELD = (
+    REQUIRED_PLAYER_FEATURES_OUTFIELD + OPTIONAL_PLAYER_FEATURES_OUTFIELD
+)
+
+
+def _build_required_columns(position: int) -> list[str]:
+    """Return the columns that MUST be present for a position."""
+    if position == 1:
+        req_player = REQUIRED_PLAYER_FEATURES_GK
+    else:
+        req_player = REQUIRED_PLAYER_FEATURES_OUTFIELD
+    cols: list[str] = []
+    cols.extend(_expand_rolling("p_", req_player))
+    cols.extend(_expand_rolling("t_", REQUIRED_TEAM_FEATURES))
+    cols.extend(_expand_rolling("o_", REQUIRED_TEAM_FEATURES))
+    cols.extend(OPENFPL_STATIC_FEATURES)
+    return cols
 
 
 def get_openfpl_feature_columns(df: pd.DataFrame, position: int) -> list[str]:
-    """Build OpenFPL feature list for a position, filtered to existing columns."""
+    """Build OpenFPL feature list for a position, enforcing required features.
+
+    Raises ``ValueError`` if any required feature is absent from *df*.
+    Optional (Understat-derived) features that are absent trigger a warning.
+    """
     if position == 1:
         player_feats = OPENFPL_PLAYER_FEATURES_GK
     else:
         player_feats = OPENFPL_PLAYER_FEATURES_OUTFIELD
 
-    cols = []
-    cols.extend(_expand_rolling("p_", player_feats))
-    cols.extend(_expand_rolling("t_", OPENFPL_TEAM_FEATURES))
-    cols.extend(_expand_rolling("o_", OPENFPL_OPP_FEATURES))
-    cols.extend(OPENFPL_STATIC_FEATURES)
+    all_cols: list[str] = []
+    all_cols.extend(_expand_rolling("p_", player_feats))
+    all_cols.extend(_expand_rolling("t_", OPENFPL_TEAM_FEATURES))
+    all_cols.extend(_expand_rolling("o_", OPENFPL_OPP_FEATURES))
+    all_cols.extend(OPENFPL_STATIC_FEATURES)
 
-    existing = [c for c in cols if c in df.columns]
-    missing = [c for c in cols if c not in df.columns]
-    if missing:
-        logger.warning("Missing %d OpenFPL features for position %s", len(missing), position)
+    required = set(_build_required_columns(position))
+    missing_required = sorted(c for c in required if c not in df.columns)
+    if missing_required:
+        raise ValueError(
+            f"Position {POSITION_NAMES.get(position, position)} missing "
+            f"{len(missing_required)} required features: {missing_required[:5]}"
+            + (f" ... and {len(missing_required) - 5} more" if len(missing_required) > 5 else "")
+        )
+
+    existing = [c for c in all_cols if c in df.columns]
+    optional_missing = [c for c in all_cols if c not in df.columns]
+    if optional_missing:
+        logger.warning(
+            "Position %s: %d optional features absent (Understat data not available)",
+            POSITION_NAMES.get(position, position),
+            len(optional_missing),
+        )
     return existing
 
 
@@ -182,9 +242,9 @@ def _sample_rf_params(rng: random.Random, n_jobs: int) -> dict:
     }
 
 
-def _sample_xgb_params(rng: random.Random, n_jobs: int) -> dict:
+def _sample_xgb_params(rng: random.Random, n_jobs: int, use_gpu: bool = False) -> dict:
     """Sample XGBoost hyperparameters from the OpenFPL paper's discrete grid."""
-    return {
+    params = {
         "n_estimators": rng.choice([300, 600, 1200]),
         "learning_rate": rng.choice([0.01, 0.05, 0.1]),
         "max_depth": rng.choice([3, 5, 7]),
@@ -197,6 +257,10 @@ def _sample_xgb_params(rng: random.Random, n_jobs: int) -> dict:
         "objective": "reg:squarederror",
         "verbosity": 0,
     }
+    if use_gpu:
+        params["device"] = "cuda"
+        params["tree_method"] = "hist"
+    return params
 
 
 def _evaluate_and_collect(
@@ -221,6 +285,7 @@ def _evaluate_and_collect(
     cv = GroupKFold(n_splits=n_splits)
     maes: list[float] = []
     fold_models: list = []
+    require_gpu = str(params.get("device", "")).lower() == "cuda"
 
     for train_idx, val_idx in cv.split(X, y, groups=groups):
         X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
@@ -242,6 +307,22 @@ def _evaluate_and_collect(
         fold_params["random_state"] = random_state
         model = model_cls(**fold_params)
         model.fit(X_train_scaled, y_train_scaled, sample_weight=w_train)
+        if require_gpu and hasattr(model, "get_booster"):
+            try:
+                cfg = json.loads(model.get_booster().save_config())
+                actual = (
+                    cfg.get("learner", {})
+                    .get("generic_param", {})
+                    .get("device", "")
+                    .lower()
+                )
+            except Exception:
+                actual = ""
+            if not actual.startswith("cuda"):
+                raise RuntimeError(
+                    "GPU requested for XGBoost but training ran on CPU. "
+                    "Ensure CUDA runtime is available in WSL and XGBoost can see the GPU."
+                )
 
         preds_scaled = model.predict(X_val_scaled)
         preds = scaler_y.inverse_transform(preds_scaled.reshape(-1, 1)).ravel()
@@ -288,6 +369,7 @@ def train_openfpl_models(
     positions: Iterable[int] | None = None,
     skip_existing: bool = False,
     n_jobs: int = 1,
+    use_gpu: bool = False,
 ) -> dict[int, OpenFPLModelBundle]:
     try:
         from sklearn.ensemble import RandomForestRegressor
@@ -393,7 +475,7 @@ def train_openfpl_models(
             )
             _maybe_insert("rf", rf_params, rf_score, rf_fold_models)
 
-            xgb_params = _sample_xgb_params(rng, n_jobs=n_jobs)
+            xgb_params = _sample_xgb_params(rng, n_jobs=n_jobs, use_gpu=use_gpu)
             xgb_score, xgb_fold_models = _evaluate_and_collect(
                 XGBRegressor,
                 xgb_params,
@@ -427,15 +509,27 @@ def train_openfpl_models(
 
         # Collect all fold models from selected configs (K × n_splits)
         models: list = []
+        rf_count = sum(1 for _, _, kind, _, _ in selected if kind == "rf")
+        xgb_count = sum(1 for _, _, kind, _, _ in selected if kind == "xgb")
         for _neg_mae, _seq, _kind, _params, fold_models in selected:
             models.extend(fold_models)
         logger.info(
-            "%s ensemble: %d models (%d configs × %d folds)",
-            pos_name, len(models), len(selected), n_splits,
+            "%s ensemble: %d models (%d configs × %d folds, rf=%d xgb=%d)",
+            pos_name, len(models), len(selected), n_splits, rf_count, xgb_count,
         )
+        if rf_count == 0 or xgb_count == 0:
+            missing = "RF" if rf_count == 0 else "XGBoost"
+            logger.warning(
+                "%s ensemble contains no %s models — consider increasing n_search",
+                pos_name, missing,
+            )
 
-        # Fit global scalers on full data for prediction-time use
-        # (paper uses a single global xscaler/yscaler shared across positions)
+        # Fit global scalers on full data for prediction-time use.
+        # NOTE: Fold models were trained with fold-specific MinMaxScalers, but at
+        # inference time we apply a single global scaler.  This matches the paper's
+        # reference implementation (play.ipynb) which loads one shared xscaler/yscaler
+        # and applies it to all fold-model predictions.  The approximation is
+        # reasonable because MinMaxScaler ranges are similar across GroupKFold splits.
         imputer = SimpleImputer(strategy="median")
         X_imp = imputer.fit_transform(X)
         scaler_x = MinMaxScaler()
@@ -448,6 +542,8 @@ def train_openfpl_models(
             "k_best": k_best,
             "n_splits": n_splits,
             "n_models": len(models),
+            "rf_count": rf_count,
+            "xgb_count": xgb_count,
             "random_state": random_state,
         }
 

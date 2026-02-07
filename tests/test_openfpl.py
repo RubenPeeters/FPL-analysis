@@ -5,13 +5,27 @@ import pandas as pd
 import pytest
 
 from fpl.openfpl import (
+    _build_required_columns,
+    _evaluate_and_collect,
     _make_sample_weights,
     _sample_rf_params,
     _sample_xgb_params,
     compute_league_ranks_from_matches,
+    get_openfpl_feature_columns,
     train_openfpl_models,
 )
 from fpl.xp import _build_fpl_to_understat_name_map, _enrich_with_understat_team_data
+
+
+def _make_minimal_df(position: int, n_rows: int = 6) -> pd.DataFrame:
+    """Build a minimal DataFrame containing all required features for a position."""
+    rng = np.random.default_rng(42)
+    required_cols = _build_required_columns(position)
+    data: dict = {c: rng.random(n_rows).astype(np.float32) for c in required_cols}
+    data["element_type"] = [position] * n_rows
+    data["target_points"] = rng.random(n_rows).astype(np.float32) * 10
+    data["team_id"] = [i % 3 + 1 for i in range(n_rows)]
+    return pd.DataFrame(data)
 
 
 def test_compute_league_ranks_from_matches():
@@ -157,16 +171,7 @@ def test_train_openfpl_models_keeps_cv_fold_models(tmp_path, monkeypatch):
     pytest.importorskip("sklearn")
     pytest.importorskip("xgboost")
 
-    df = pd.DataFrame(
-        {
-            "element_type": [1, 1, 1, 1, 1, 1],
-            "target_points": [1.0, 2.0, 0.0, 3.0, 1.5, 2.5],
-            "team_id": [1, 1, 2, 2, 3, 3],
-            "p_fpl_points_mean_1": [0.1, 0.2, 0.3, 0.4, 0.2, 0.5],
-            "was_home": [True, False, True, False, True, False],
-            "availability_bucket": [1.0] * 6,
-        }
-    )
+    df = _make_minimal_df(position=1, n_rows=6)
 
     class DummyModel:
         def predict(self, X):
@@ -193,3 +198,123 @@ def test_train_openfpl_models_keeps_cv_fold_models(tmp_path, monkeypatch):
     bundle = bundles[1]
     assert bundle.meta["n_models"] == 2
     assert len(bundle.models) == 2
+
+
+def test_ensemble_metadata_tracks_model_families(tmp_path, monkeypatch):
+    """Bundle metadata records rf_count and xgb_count from K-best selection."""
+    pytest.importorskip("sklearn")
+    pytest.importorskip("xgboost")
+
+    df = _make_minimal_df(position=1, n_rows=6)
+
+    class DummyModel:
+        def predict(self, X):
+            return np.zeros(len(X))
+
+    call_count = 0
+
+    def fake_eval(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        # Alternate RF (odd) and XGB (even) calls within each iteration
+        return 0.5 - 0.01 * call_count, [DummyModel()] * 3
+
+    monkeypatch.setattr("fpl.openfpl._evaluate_and_collect", fake_eval)
+    monkeypatch.setattr("fpl.openfpl._save_bundle", lambda bundle, path: None)
+
+    bundles = train_openfpl_models(
+        df,
+        output_dir=tmp_path,
+        n_search=3,
+        k_best=2,
+        n_splits=3,
+        random_state=7,
+        positions=[1],
+        n_jobs=1,
+    )
+
+    bundle = bundles[1]
+    assert "rf_count" in bundle.meta
+    assert "xgb_count" in bundle.meta
+    assert bundle.meta["rf_count"] + bundle.meta["xgb_count"] == 2  # k_best=2
+    assert bundle.meta["n_models"] == 2 * 3  # k_best × n_splits
+
+
+def test_feature_columns_raises_on_missing_required():
+    """get_openfpl_feature_columns must raise ValueError when required features are absent."""
+    # DataFrame with only one column — missing most required features
+    df = pd.DataFrame({"p_fpl_points_mean_1": [0.1, 0.2]})
+    with pytest.raises(ValueError, match="missing.*required features"):
+        get_openfpl_feature_columns(df, position=2)
+
+
+def test_feature_columns_warns_on_missing_optional(caplog):
+    """Missing optional features log a warning but don't raise."""
+    import logging
+
+    df = _make_minimal_df(position=2, n_rows=4)
+    # Required features present, optional (xG, xA, etc.) are absent
+    with caplog.at_level(logging.WARNING, logger="fpl.openfpl"):
+        cols = get_openfpl_feature_columns(df, position=2)
+    assert len(cols) > 0
+    assert any("optional features absent" in r.message for r in caplog.records)
+
+
+def test_feature_columns_returns_all_when_complete():
+    """When all features present, all are returned without warnings."""
+    from fpl.openfpl import (
+        OPENFPL_OPP_FEATURES,
+        OPENFPL_PLAYER_FEATURES_GK,
+        OPENFPL_STATIC_FEATURES,
+        OPENFPL_TEAM_FEATURES,
+        _expand_rolling,
+    )
+
+    all_cols = (
+        _expand_rolling("p_", OPENFPL_PLAYER_FEATURES_GK)
+        + _expand_rolling("t_", OPENFPL_TEAM_FEATURES)
+        + _expand_rolling("o_", OPENFPL_OPP_FEATURES)
+        + OPENFPL_STATIC_FEATURES
+    )
+    df = pd.DataFrame({c: [0.1, 0.2] for c in all_cols})
+    cols = get_openfpl_feature_columns(df, position=1)
+    assert len(cols) == len(all_cols)
+
+
+def test_evaluate_and_collect_raises_when_gpu_falls_back():
+    """GPU mode must fail if model reports CPU device after fit."""
+    pytest.importorskip("sklearn")
+
+    X = pd.DataFrame({"f1": [0.1, 0.2, 0.3, 0.4], "f2": [1.0, 2.0, 3.0, 4.0]})
+    y = np.array([0.0, 1.0, 0.0, 1.0], dtype=float)
+    groups = np.array([1, 1, 2, 2], dtype=int)
+    sample_weight = np.ones_like(y)
+
+    class DummyBooster:
+        def save_config(self):
+            return '{"learner": {"generic_param": {"device": "cpu"}}}'
+
+    class DummyXGB:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def fit(self, X_train, y_train, sample_weight=None):
+            return self
+
+        def predict(self, X_val):
+            return np.zeros(len(X_val), dtype=float)
+
+        def get_booster(self):
+            return DummyBooster()
+
+    with pytest.raises(RuntimeError, match="GPU requested"):
+        _evaluate_and_collect(
+            DummyXGB,
+            {"device": "cuda"},
+            X,
+            y,
+            groups,
+            n_splits=2,
+            sample_weight=sample_weight,
+            random_state=42,
+        )

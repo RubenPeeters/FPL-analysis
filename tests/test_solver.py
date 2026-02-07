@@ -355,3 +355,56 @@ def test_solver_xi_valid_formation():
         assert 3 <= counts["DEF"] <= 5, f"GW{week['gameweek']}: {counts['DEF']} DEF in XI"
         assert 2 <= counts["MID"] <= 5, f"GW{week['gameweek']}: {counts['MID']} MID in XI"
         assert 1 <= counts["FWD"] <= 3, f"GW{week['gameweek']}: {counts['FWD']} FWD in XI"
+
+
+def test_solver_outputs_bench_order_with_gk_separate():
+    """Bench output should expose one GK slot and ordered outfield bench."""
+    players_df, _, user_state = _make_test_data()
+    xp_df = _make_xp_df(players_df, gw=10, horizon=1)
+
+    solver = MPOSolver(horizon=1, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+    week = plan[0]
+
+    pos_map = players_df.set_index("element_id")["position"].to_dict()
+    assert len(week["bench"]) == 4
+    assert len(week["bench_order"]) == 3
+    assert week["bench_gk"] in week["bench"]
+    assert week["bench_gk"] not in week["bench_order"]
+    assert pos_map[week["bench_gk"]] == "GKP"
+    assert all(pos_map[p] != "GKP" for p in week["bench_order"])
+
+
+def test_solver_forced_triple_captain_week():
+    """Forced triple-captain week should be reflected in plan output."""
+    players_df, _, user_state = _make_test_data()
+    user_state = UserState(
+        squad=user_state.squad,
+        bank=user_state.bank,
+        ft_balance=user_state.ft_balance,
+        chips={"triple_captain": {"available": True, "forced_gw": 11}},
+    )
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+
+    chip_by_gw = {w["gameweek"]: w["chip"] for w in plan}
+    assert chip_by_gw[10] is None
+    assert chip_by_gw[11] == "triple_captain"
+
+
+def test_solver_forced_bench_boost_week():
+    """Forced bench-boost week should be reflected in plan output."""
+    players_df, _, user_state = _make_test_data()
+    user_state = UserState(
+        squad=user_state.squad,
+        bank=user_state.bank,
+        ft_balance=user_state.ft_balance,
+        chips={"bench_boost": {"available": True, "forced_gw": 10}},
+    )
+    xp_df = _make_xp_df(players_df, gw=10, horizon=2)
+
+    solver = MPOSolver(horizon=2, decay=0.95)
+    plan = solver.solve(players_df, xp_df, user_state, 10)
+    assert plan[0]["chip"] == "bench_boost"

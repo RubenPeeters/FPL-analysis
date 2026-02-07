@@ -100,6 +100,8 @@ class FPLScraper:
         cols = [
             "id", "event", "team_h", "team_a",
             "team_h_difficulty", "team_a_difficulty",
+            "team_h_score", "team_a_score",
+            "kickoff_time",
             "finished", "started",
         ]
         available = [c for c in cols if c in df.columns]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import heapq
 import json
 import logging
 import random
@@ -143,44 +144,62 @@ def compute_league_ranks_from_matches(team_matches: pd.DataFrame) -> pd.DataFram
 
 
 def _make_sample_weights(y: np.ndarray, n_bins: int) -> np.ndarray:
+    """Compute balanced sample weights following the OpenFPL paper methodology.
+
+    Steps: discretize targets → sklearn balanced weighting → 95th pctl clip → unit mean.
+    """
+    from sklearn.utils.class_weight import compute_sample_weight
+
     if len(y) == 0:
         return np.array([])
     try:
         bins = pd.qcut(y, q=n_bins, labels=False, duplicates="drop")
     except ValueError:
         bins = pd.Series([0] * len(y))
-    bins = bins.astype(int)
-    counts = np.bincount(bins, minlength=int(bins.max()) + 1)
-    weights = 1.0 / counts[bins]
+    bins = np.asarray(bins, dtype=int)
+
+    weights = compute_sample_weight("balanced", bins)
+    # Clip at 95th percentile to limit outlier influence
+    cap = np.percentile(weights, 95)
+    weights = np.clip(weights, 0, cap)
+    # Rescale to unit mean
+    mean_w = weights.mean()
+    if mean_w > 0:
+        weights = weights / mean_w
     return weights
 
 
 def _sample_rf_params(rng: random.Random, n_jobs: int) -> dict:
+    """Sample RF hyperparameters from the OpenFPL paper's discrete grid."""
     return {
-        "n_estimators": rng.randint(100, 600),
-        "max_features": rng.uniform(0.2, 1.0),
-        "max_depth": rng.randint(2, 25),
-        "min_samples_split": rng.randint(2, 10),
-        "min_samples_leaf": rng.randint(1, 10),
-        "max_samples": rng.uniform(0.5, 1.0),
+        "n_estimators": rng.choice([200, 400, 800]),
+        "max_depth": rng.choice([10, 20, None]),
+        "min_samples_split": rng.choice([2, 5]),
+        "min_samples_leaf": rng.choice([1, 2, 5]),
+        "max_features": rng.choice(["sqrt", 0.2, 1.0]),
+        "bootstrap": rng.choice([True, False]),
         "n_jobs": n_jobs,
     }
 
 
 def _sample_xgb_params(rng: random.Random, n_jobs: int) -> dict:
+    """Sample XGBoost hyperparameters from the OpenFPL paper's discrete grid."""
     return {
-        "n_estimators": rng.randint(100, 600),
-        "learning_rate": rng.uniform(0.01, 0.3),
-        "max_depth": rng.randint(2, 8),
-        "subsample": rng.uniform(0.5, 1.0),
-        "colsample_bytree": rng.uniform(0.5, 1.0),
+        "n_estimators": rng.choice([300, 600, 1200]),
+        "learning_rate": rng.choice([0.01, 0.05, 0.1]),
+        "max_depth": rng.choice([3, 5, 7]),
+        "subsample": rng.choice([0.5, 0.75, 1.0]),
+        "colsample_bytree": rng.choice([0.5, 0.75, 1.0]),
+        "min_child_weight": rng.choice([1.0, 5.0]),
+        "gamma": rng.choice([0.0, 0.1]),
+        "reg_lambda": rng.choice([1.0, 5.0]),
         "n_jobs": n_jobs,
         "objective": "reg:squarederror",
         "verbosity": 0,
     }
 
 
-def _evaluate_model(
+def _evaluate_and_collect(
     model_cls,
     params: dict,
     X: pd.DataFrame,
@@ -189,7 +208,11 @@ def _evaluate_model(
     n_splits: int,
     sample_weight: np.ndarray,
     random_state: int,
-) -> float:
+) -> tuple[float, list]:
+    """Train model per CV fold, return (mean_mae, fold_models).
+
+    Fold models are kept for the ensemble (paper methodology: K×n_splits models).
+    """
     from sklearn.impute import SimpleImputer
     from sklearn.metrics import mean_absolute_error
     from sklearn.model_selection import GroupKFold
@@ -197,6 +220,7 @@ def _evaluate_model(
 
     cv = GroupKFold(n_splits=n_splits)
     maes: list[float] = []
+    fold_models: list = []
 
     for train_idx, val_idx in cv.split(X, y, groups=groups):
         X_train, X_val = X.iloc[train_idx], X.iloc[val_idx]
@@ -214,17 +238,19 @@ def _evaluate_model(
         scaler_y = MinMaxScaler()
         y_train_scaled = scaler_y.fit_transform(y_train.reshape(-1, 1)).ravel()
 
-        params = dict(params)
-        params["random_state"] = random_state
-        model = model_cls(**params)
+        fold_params = dict(params)
+        fold_params["random_state"] = random_state
+        model = model_cls(**fold_params)
         model.fit(X_train_scaled, y_train_scaled, sample_weight=w_train)
 
         preds_scaled = model.predict(X_val_scaled)
         preds = scaler_y.inverse_transform(preds_scaled.reshape(-1, 1)).ravel()
 
         maes.append(mean_absolute_error(y_val, preds))
+        fold_models.append(model)
 
-    return float(np.mean(maes)) if maes else float("inf")
+    mae = float(np.mean(maes)) if maes else float("inf")
+    return mae, fold_models
 
 
 @dataclass
@@ -238,9 +264,14 @@ class OpenFPLModelBundle:
     meta: dict
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
-        X = df[self.feature_cols].copy()
-        X_imp = self.imputer.transform(X)
-        X_scaled = self.scaler_x.transform(X_imp)
+        """Predict using all ensemble models and take the median.
+
+        Uses np.nan_to_num(0) for missing values, matching the paper's
+        reference implementation (play.ipynb).
+        """
+        X = df[self.feature_cols].values.astype(float)
+        X = np.nan_to_num(X, nan=0.0)
+        X_scaled = np.nan_to_num(self.scaler_x.transform(X), nan=0.0)
         preds = [model.predict(X_scaled) for model in self.models]
         stacked = np.vstack(preds) if preds else np.zeros((1, len(X)))
         median_scaled = np.median(stacked, axis=0)
@@ -325,7 +356,11 @@ def train_openfpl_models(
             pos_name, len(X), len(feature_cols), n_search, k_best, n_splits,
         )
 
-        candidates: list[tuple[str, dict, float]] = []
+        # K-Best heap: max-heap of size k_best (negate MAE for max-heap via heapq)
+        # Each entry: (-mae, seq, kind, params, fold_models)
+        # seq is a tiebreaker to avoid comparing dicts
+        kbest_heap: list[tuple[float, int, str, dict, list]] = []
+        seq_counter = 0
         progress = tqdm(
             range(n_search),
             desc=f"OpenFPL search ({pos_name})",
@@ -333,9 +368,20 @@ def train_openfpl_models(
             leave=False,
         )
         checkpoint = max(1, n_search // 5)
+
+        def _maybe_insert(kind: str, params: dict, mae: float, fold_models: list) -> None:
+            nonlocal seq_counter, kbest_heap
+            if len(kbest_heap) < k_best:
+                heapq.heappush(kbest_heap, (-mae, seq_counter, kind, params, fold_models))
+                seq_counter += 1
+            elif mae < -kbest_heap[0][0]:
+                # New candidate beats worst in heap — replace it
+                heapq.heapreplace(kbest_heap, (-mae, seq_counter, kind, params, fold_models))
+                seq_counter += 1
+
         for i in progress:
             rf_params = _sample_rf_params(rng, n_jobs=n_jobs)
-            rf_score = _evaluate_model(
+            rf_score, rf_fold_models = _evaluate_and_collect(
                 RandomForestRegressor,
                 rf_params,
                 X,
@@ -345,10 +391,10 @@ def train_openfpl_models(
                 weights,
                 random_state,
             )
-            candidates.append(("rf", rf_params, rf_score))
+            _maybe_insert("rf", rf_params, rf_score, rf_fold_models)
 
             xgb_params = _sample_xgb_params(rng, n_jobs=n_jobs)
-            xgb_score = _evaluate_model(
+            xgb_score, xgb_fold_models = _evaluate_and_collect(
                 XGBRegressor,
                 xgb_params,
                 X,
@@ -358,47 +404,50 @@ def train_openfpl_models(
                 weights,
                 random_state,
             )
-            candidates.append(("xgb", xgb_params, xgb_score))
+            _maybe_insert("xgb", xgb_params, xgb_score, xgb_fold_models)
 
-            if len(candidates) % 10 == 0:
-                best = min(c[2] for c in candidates)
+            if (i + 1) % 5 == 0 and kbest_heap:
+                best = -max(kbest_heap)[0]
                 progress.set_postfix(best_mae=f"{best:.3f}")
             if (i + 1) % checkpoint == 0 or (i + 1) == n_search:
-                best = min(c[2] for c in candidates)
-                logger.info(
-                    "%s search progress: %d/%d trials, best_cv_mae=%.4f",
-                    pos_name, i + 1, n_search, best,
-                )
+                if kbest_heap:
+                    best = -max(kbest_heap)[0]
+                    logger.info(
+                        "%s search progress: %d/%d trials, best_cv_mae=%.4f",
+                        pos_name, i + 1, n_search, best,
+                    )
 
-        candidates.sort(key=lambda x: x[2])
-        selected = candidates[:k_best]
+        # Extract selected configs sorted by MAE (best first)
+        selected = sorted(kbest_heap, key=lambda x: -x[0])
+        best_mae = -selected[0][0] if selected else float("nan")
         logger.info(
-            "%s search complete: selected %d models, best_cv_mae=%.4f",
-            pos_name, len(selected), selected[0][2] if selected else float("nan"),
+            "%s search complete: selected %d configs, best_cv_mae=%.4f",
+            pos_name, len(selected), best_mae,
         )
 
+        # Collect all fold models from selected configs (K × n_splits)
+        models: list = []
+        for _neg_mae, _seq, _kind, _params, fold_models in selected:
+            models.extend(fold_models)
+        logger.info(
+            "%s ensemble: %d models (%d configs × %d folds)",
+            pos_name, len(models), len(selected), n_splits,
+        )
+
+        # Fit global scalers on full data for prediction-time use
+        # (paper uses a single global xscaler/yscaler shared across positions)
         imputer = SimpleImputer(strategy="median")
         X_imp = imputer.fit_transform(X)
         scaler_x = MinMaxScaler()
-        X_scaled = scaler_x.fit_transform(X_imp)
+        scaler_x.fit(X_imp)
         scaler_y = MinMaxScaler()
-        y_scaled = scaler_y.fit_transform(y.reshape(-1, 1)).ravel()
-
-        models = []
-        for kind, params, _score in selected:
-            params = dict(params)
-            params["random_state"] = random_state
-            if kind == "rf":
-                model = RandomForestRegressor(**params)
-            else:
-                model = XGBRegressor(**params)
-            model.fit(X_scaled, y_scaled, sample_weight=weights)
-            models.append(model)
+        scaler_y.fit(y.reshape(-1, 1))
 
         meta = {
             "n_search": n_search,
             "k_best": k_best,
             "n_splits": n_splits,
+            "n_models": len(models),
             "random_state": random_state,
         }
 
@@ -420,7 +469,7 @@ def train_openfpl_models(
         )
 
         # Free memory before next position
-        del pos_df, X, y, candidates, models, bundle
+        del pos_df, X, y, kbest_heap, models, bundle, selected
         gc.collect()
 
     return bundles
@@ -449,6 +498,7 @@ def _save_bundle(bundle: OpenFPLModelBundle, path: Path) -> None:
     meta_path = path.with_suffix(".json")
     meta = {k: v for k, v in bundle.meta.items()}
     meta["position"] = bundle.position
+    meta["n_features"] = len(bundle.feature_cols)
     meta["feature_cols"] = bundle.feature_cols
     meta_path.write_text(json.dumps(meta, indent=2))
 

@@ -340,6 +340,110 @@ class LGBMPredictor(BasePredictor):
         return row
 
 
+# Known FPL short-name → Understat full-name aliases (normalized).
+_FPL_UNDERSTAT_ALIASES: dict[str, str] = {
+    "mancity": "manchestercity",
+    "manutd": "manchesterunited",
+    "newcastle": "newcastleunited",
+    "nottmforest": "nottinghamforest",
+    "spurs": "tottenham",
+    "wolves": "wolverhamptonwanderers",
+}
+
+
+def _build_fpl_to_understat_name_map(fpl_teams_df: pd.DataFrame, understat_names: list[str]) -> dict[int, str]:
+    """Map FPL team ID → Understat team_title using name matching + aliases."""
+    from fpl.features import normalize_text
+
+    us_by_norm = {normalize_text(n): n for n in understat_names}
+    mapping: dict[int, str] = {}
+    for _, row in fpl_teams_df.iterrows():
+        tid = int(row["id"])
+        fpl_norm = normalize_text(row["name"])
+        # Direct match
+        if fpl_norm in us_by_norm:
+            mapping[tid] = us_by_norm[fpl_norm]
+        # Alias match
+        elif fpl_norm in _FPL_UNDERSTAT_ALIASES:
+            alias = _FPL_UNDERSTAT_ALIASES[fpl_norm]
+            if alias in us_by_norm:
+                mapping[tid] = us_by_norm[alias]
+    return mapping
+
+
+def _enrich_with_understat_team_data(team_matches: pd.DataFrame) -> pd.DataFrame:
+    """Merge Understat team metrics (xG, xGA, deep, etc.) into FPL fixture-derived rows."""
+    from fpl.config import PROJECT_ROOT
+
+    data_dir = PROJECT_ROOT / "data"
+    understat_dir = data_dir / "understat" / "processed"
+    teams_path = data_dir / "teams.csv"
+
+    if not teams_path.exists():
+        logger.warning("teams.csv not found — cannot map FPL teams to Understat")
+        return team_matches
+
+    # Detect current season from fixture dates (Aug-May season starts in year N)
+    dates = team_matches["date"].dropna()
+    if dates.empty:
+        return team_matches
+    latest_date = dates.max()
+    season_start = latest_date.year if latest_date.month >= 7 else latest_date.year - 1
+
+    us_path = understat_dir / str(season_start) / "team_matches.csv"
+    if not us_path.exists():
+        logger.warning("Understat team data not found at %s — team features will be partial", us_path)
+        return team_matches
+
+    fpl_teams = pd.read_csv(teams_path)
+    us_teams = pd.read_csv(us_path)
+    us_teams["date"] = pd.to_datetime(us_teams["date"], errors="coerce")
+
+    # Strip timezone for merge compatibility
+    for df in (team_matches, us_teams):
+        if hasattr(df["date"].dtype, "tz") and df["date"].dtype.tz is not None:
+            df["date"] = df["date"].dt.tz_localize(None)
+
+    understat_names = us_teams["team_title"].unique().tolist()
+    id_to_us_name = _build_fpl_to_understat_name_map(fpl_teams, understat_names)
+    team_matches["_us_team"] = team_matches["team"].map(id_to_us_name)
+
+    unmatched = team_matches["_us_team"].isna().sum()
+    if unmatched:
+        logger.warning("%d team-match rows could not be matched to Understat teams", unmatched)
+
+    # Build lookup from (understat_name, date_str) → Understat metrics
+    us_teams["_date_key"] = us_teams["date"].dt.strftime("%Y-%m-%d")
+    team_matches["_date_key"] = team_matches["date"].dt.strftime("%Y-%m-%d")
+
+    us_cols = ["team_xG", "team_xGA", "deep", "deep_allowed"]
+    for col in us_cols:
+        if col in us_teams.columns:
+            us_teams[col] = pd.to_numeric(us_teams[col], errors="coerce")
+
+    us_lookup = us_teams.set_index(["team_title", "_date_key"])[
+        [c for c in us_cols if c in us_teams.columns]
+    ]
+
+    merged = team_matches.merge(
+        us_lookup,
+        left_on=["_us_team", "_date_key"],
+        right_index=True,
+        how="left",
+    )
+
+    # Rename to match training column names
+    rename_map = {"deep": "team_deep", "deep_allowed": "team_deep_allowed"}
+    merged = merged.rename(columns={k: v for k, v in rename_map.items() if k in merged.columns})
+
+    merged = merged.drop(columns=["_us_team", "_date_key"], errors="ignore")
+
+    n_enriched = merged["team_xG"].notna().sum()
+    logger.info("Understat team enrichment: %d/%d rows matched", n_enriched, len(merged))
+
+    return merged
+
+
 class OpenFPLPredictor(BasePredictor):
     """OpenFPL-style predictor using per-position model bundles."""
 
@@ -432,8 +536,11 @@ class OpenFPLPredictor(BasePredictor):
 
         required = {"event", "team_h", "team_a", "kickoff_time"}
         if not required.issubset(fixtures_df.columns):
+            logger.warning("fixtures_df missing required columns for team features: %s",
+                           required - set(fixtures_df.columns))
             return pd.DataFrame(), {}
         if "team_h_score" not in fixtures_df.columns or "team_a_score" not in fixtures_df.columns:
+            logger.warning("fixtures_df missing score columns — cannot build team features")
             return pd.DataFrame(), {}
 
         finished = fixtures_df[
@@ -473,7 +580,14 @@ class OpenFPLPredictor(BasePredictor):
         team_matches = pd.DataFrame(rows)
         team_matches["date"] = pd.to_datetime(team_matches["date"], errors="coerce")
 
-        team_stats = ["team_goals_scored", "team_goals_conceded"]
+        # Enrich with Understat team metrics (team_xG, team_xGA, deep, etc.)
+        team_matches = _enrich_with_understat_team_data(team_matches)
+
+        team_stats = [
+            "team_goals_scored", "team_goals_conceded",
+            "team_xG", "team_xGA", "team_deep", "team_deep_allowed",
+        ]
+        team_stats = [c for c in team_stats if c in team_matches.columns]
         team_matches = compute_rolling_means(team_matches, ["team"], team_stats, prefix="t_")
 
         ranks = compute_league_ranks_from_matches(team_matches)

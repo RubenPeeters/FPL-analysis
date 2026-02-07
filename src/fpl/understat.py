@@ -229,11 +229,12 @@ class UnderstatScraper:
 
         # Expand PPDA dicts into numeric columns if present
         def _parse_ppda(value, key):
+            import ast
             try:
                 if isinstance(value, str) and value.startswith("{"):
-                    data = eval(value, {"__builtins__": {}})
+                    data = ast.literal_eval(value)
                     return float(data.get(key)) if key in data else None
-            except Exception:
+            except (ValueError, SyntaxError):
                 return None
             return None
 

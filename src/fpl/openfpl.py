@@ -608,20 +608,51 @@ def load_openfpl_models(model_dir: Path | str) -> dict[int, OpenFPLModelBundle]:
             "Install with: uv pip install 'fpl-analysis[openfpl]'"
         ) from exc
 
+    import logging
+    logger = logging.getLogger(__name__)
+
     model_dir = Path(model_dir)
     bundles: dict[int, OpenFPLModelBundle] = {}
     for pos, name in POSITION_NAMES.items():
         path = model_dir / f"{name}.joblib"
         if not path.exists():
             continue
+        logger.info(f"Loading OpenFPL {name} bundle from {path} (size: {path.stat().st_size / 1e9:.2f} GB)")
+        # Load directly into RAM - requires sufficient memory (24GB+ recommended)
         payload = joblib.load(path)
+
+        # Force single-threaded CPU-only prediction to avoid threading deadlocks
+        models = payload["models"]
+        for model in models:
+            # Try multiple approaches to force single-threaded CPU-only mode
+            if hasattr(model, 'set_params'):
+                try:
+                    # XGBoost parameters
+                    model.set_params(
+                        n_jobs=1,
+                        nthread=1,
+                        tree_method='auto',  # Ensure no GPU
+                        predictor='cpu_predictor',  # Force CPU predictor
+                    )
+                except Exception:
+                    # Sklearn parameters
+                    try:
+                        model.set_params(n_jobs=1)
+                    except Exception:
+                        pass
+            # Direct attribute setting as fallback
+            if hasattr(model, 'n_jobs'):
+                model.n_jobs = 1
+            if hasattr(model, 'nthread'):
+                model.nthread = 1
+
         bundles[pos] = OpenFPLModelBundle(
             position=payload["position"],
             feature_cols=payload["feature_cols"],
             imputer=payload["imputer"],
             scaler_x=payload["scaler_x"],
             scaler_y=payload["scaler_y"],
-            models=payload["models"],
+            models=models,
             meta=payload.get("meta", {}),
         )
     if not bundles:

@@ -360,6 +360,53 @@ def _mask_future_fixture_scores(fixtures_df: pd.DataFrame, gameweek: int) -> pd.
     return fx
 
 
+def _validate_starting_squad(
+    squad_ids: list[int],
+    players_df: pd.DataFrame,
+    budget: int = 1000,
+    composition: dict[str, int] | None = None,
+    max_per_team: int = 3,
+) -> int:
+    """Validate a user-provided starting squad. Returns remaining bank."""
+    comp = composition or {"GKP": 2, "DEF": 5, "MID": 5, "FWD": 3}
+
+    if len(squad_ids) != 15:
+        raise ValueError(f"Starting squad must have exactly 15 players, got {len(squad_ids)}")
+
+    valid_ids = set(players_df["element_id"].astype(int))
+    invalid = set(squad_ids) - valid_ids
+    if invalid:
+        raise ValueError(f"Unknown player IDs in starting squad: {sorted(invalid)}")
+
+    pinfo = players_df.set_index("element_id").to_dict("index")
+
+    # Position composition check
+    pos_counts: dict[str, int] = {}
+    for pid in squad_ids:
+        pos_name = POSITION_MAP[int(pinfo[pid]["element_type"])]
+        pos_counts[pos_name] = pos_counts.get(pos_name, 0) + 1
+    for pos_name, required in comp.items():
+        actual = pos_counts.get(pos_name, 0)
+        if actual != required:
+            raise ValueError(f"Position {pos_name}: expected {required}, got {actual}")
+
+    # Team limit check
+    team_counts: dict[int, int] = {}
+    for pid in squad_ids:
+        team = int(pinfo[pid]["team"])
+        team_counts[team] = team_counts.get(team, 0) + 1
+    for team, count in team_counts.items():
+        if count > max_per_team:
+            raise ValueError(f"Team {team}: {count} players exceeds max {max_per_team}")
+
+    # Budget check
+    total_cost = sum(int(pinfo[pid].get("now_cost", 0)) for pid in squad_ids)
+    if total_cost > budget:
+        raise ValueError(f"Squad cost {total_cost} exceeds budget {budget}")
+
+    return int(budget - total_cost)
+
+
 def _select_initial_squad(
     players_df: pd.DataFrame,
     xp_df: pd.DataFrame,
@@ -500,6 +547,29 @@ def _build_strategy_predictor(
     raise ValueError(f"Unsupported predictor: {predictor_name}")
 
 
+def _get_completed_configs(temp_dir: Path) -> set[tuple[int, str, int, float]]:
+    """Return set of (season, predictor, horizon, transfer_reg) tuples already computed.
+
+    Parses filenames like: config_s2025_pheuristic_h3_r0.5.csv
+    """
+    completed = set()
+    if not temp_dir.exists():
+        return completed
+
+    for csv_file in temp_dir.glob("config_*.csv"):
+        try:
+            parts = csv_file.stem.split("_")
+            season = int(parts[1][1:])      # s2025 -> 2025
+            predictor = parts[2][1:]        # pheuristic -> heuristic
+            horizon = int(parts[3][1:])     # h3 -> 3
+            reg = float(parts[4][1:])       # r0.5 -> 0.5
+            completed.add((season, predictor, horizon, reg))
+        except (IndexError, ValueError) as e:
+            logger.warning(f"Could not parse temp file {csv_file.name}: {e}")
+
+    return completed
+
+
 def run_strategy_backtest(
     seasons: list[int],
     predictors: list[str],
@@ -509,6 +579,7 @@ def run_strategy_backtest(
     end_gw: int | None = None,
     output_dir: str | Path | None = None,
     config: dict | None = None,
+    starting_squad: list[int] | None = None,
 ) -> StrategyBacktestOutputs:
     """Backtest full weekly transfer strategy with different prediction horizons."""
     cfg = config or load_config()
@@ -564,7 +635,12 @@ def run_strategy_backtest(
     if any(v < 0 for v in reg_values):
         raise ValueError("transfer_regularizations must be non-negative.")
 
-    by_gw_rows: list[dict] = []
+    # Create temp directory for incremental saves
+    temp_dir = out_dir / "temp_results"
+    temp_dir.mkdir(exist_ok=True, parents=True)
+    completed_configs = _get_completed_configs(temp_dir)
+    if completed_configs:
+        logger.info(f"Found {len(completed_configs)} completed configurations, will resume")
 
     for season in seasons:
         fpl_hist = load_fpl_historical_season(int(season))
@@ -612,6 +688,18 @@ def run_strategy_backtest(
 
             for horizon in horizon_list:
                 for transfer_regularization in reg_values:
+                    # Check if this configuration already completed
+                    config_key = (season, predictor_name, horizon, transfer_regularization)
+                    if config_key in completed_configs:
+                        logger.info(
+                            "Skipping completed: s%s %s h%s r%s",
+                            season, predictor_name, horizon, transfer_regularization
+                        )
+                        continue
+
+                    # Re-initialize by_gw_rows for this configuration
+                    by_gw_rows = []
+
                     logger.info(
                         "  Running horizon=%d transfer_regularization=%.4f",
                         horizon,
@@ -622,16 +710,26 @@ def run_strategy_backtest(
                     fx_asof = _mask_future_fixture_scores(fixtures_full, start)
                     xp_start = predictor.predict(players_df, fx_asof, start, horizon)
 
-                    squad_ids, bank = _select_initial_squad(
-                        players_df=players_df,
-                        xp_df=xp_start,
-                        gw_start=start,
-                        horizon=horizon,
-                        decay=decay,
-                        budget=1000,
-                        composition=composition,
-                        max_per_team=max_per_team,
-                    )
+                    if starting_squad is not None:
+                        bank = _validate_starting_squad(
+                            squad_ids=starting_squad,
+                            players_df=players_df,
+                            budget=1000,
+                            composition=composition,
+                            max_per_team=max_per_team,
+                        )
+                        squad_ids = sorted(starting_squad)
+                    else:
+                        squad_ids, bank = _select_initial_squad(
+                            players_df=players_df,
+                            xp_df=xp_start,
+                            gw_start=start,
+                            horizon=horizon,
+                            decay=decay,
+                            budget=1000,
+                            composition=composition,
+                            max_per_team=max_per_team,
+                        )
                     xi_start, cap_start = _pick_xi_and_captain(
                         squad_ids=squad_ids,
                         players_df=players_df,
@@ -639,8 +737,14 @@ def run_strategy_backtest(
                         gameweek=start,
                     )
                     xi_pts, cap_pts, raw_pts = _score_week(actual_by_gw, start, xi_start, cap_start)
-                    # Predicted xP for starting XI decomposition
-                    _xp_lookup = xp_start.set_index("element_id")["xp"] if "xp" in xp_start.columns else pd.Series(dtype=float)
+                    # Predicted xP for starting XI decomposition (filter to current GW only)
+                    _xp_filtered = xp_start[xp_start["event_id"] == start] if "event_id" in xp_start.columns else xp_start
+                    _xp_lookup = (
+                        _xp_filtered
+                        .set_index("element_id")["xp"]
+                        .to_dict()
+                        if "xp" in _xp_filtered.columns else {}
+                    )
                     _pred_xi = sum(float(_xp_lookup.get(pid, 0)) for pid in xi_start)
                     _pred_cap = float(_xp_lookup.get(cap_start, 0))
                     by_gw_rows.append(
@@ -711,7 +815,14 @@ def run_strategy_backtest(
                         )
                         hit_points = int(week_plan["paid_transfers"]) * transfer_cost
                         net_points = raw_pts - hit_points
-                        _xp_lookup = xp_df.set_index("element_id")["xp"] if "xp" in xp_df.columns else pd.Series(dtype=float)
+                        # Predicted xP for starting XI decomposition (filter to current GW only)
+                        _xp_filtered = xp_df[xp_df["event_id"] == gw] if "event_id" in xp_df.columns else xp_df
+                        _xp_lookup = (
+                            _xp_filtered
+                            .set_index("element_id")["xp"]
+                            .to_dict()
+                            if "xp" in _xp_filtered.columns else {}
+                        )
                         _xi_ids = [int(pid) for pid in week_plan["starting_xi"]]
                         _pred_xi = sum(float(_xp_lookup.get(pid, 0)) for pid in _xi_ids)
                         _pred_cap = float(_xp_lookup.get(int(week_plan["captain"]), 0))
@@ -735,14 +846,43 @@ def run_strategy_backtest(
                             }
                         )
 
+                        # Free prediction DataFrame memory immediately after use
+                        del xp_df, _xp_filtered, _xp_lookup
+
                         if int(week_plan["num_transfers"]) == 0:
                             ft_balance = min(max_ft, ft_balance + 1)
                         else:
                             ft_balance = 1
 
-    by_gw_df = pd.DataFrame(by_gw_rows)
-    if by_gw_df.empty:
+                    # Save this configuration's results to temp file
+                    if by_gw_rows:
+                        config_df = pd.DataFrame(by_gw_rows)
+                        filename = f"config_s{season}_p{predictor_name}_h{horizon}_r{transfer_regularization}.csv"
+                        config_df.to_csv(temp_dir / filename, index=False)
+                        logger.info(
+                            "Saved %d rows for s%s %s h%s r%s",
+                            len(config_df), season, predictor_name, horizon, transfer_regularization
+                        )
+                        del config_df  # Explicitly free memory
+                        by_gw_rows = []  # Clear for next iteration
+
+                        # Aggressive memory cleanup for large predictors (especially OpenFPL)
+                        import gc
+                        gc.collect()  # Force garbage collection
+
+    # Load and merge all configuration results from temp files
+    logger.info("Merging all configuration results...")
+    all_dfs = []
+    for csv_file in sorted(temp_dir.glob("config_*.csv")):
+        df = pd.read_csv(csv_file)
+        all_dfs.append(df)
+        logger.info(f"Loaded {len(df)} rows from {csv_file.name}")
+
+    if not all_dfs:
         raise RuntimeError("Strategy backtest produced no results.")
+
+    by_gw_df = pd.concat(all_dfs, ignore_index=True)
+    logger.info(f"Total merged rows: {len(by_gw_df)}")
 
     summary = (
         by_gw_df.groupby(["season", "predictor", "horizon", "transfer_regularization"], as_index=False)

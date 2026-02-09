@@ -213,6 +213,11 @@ def backtest(
 @click.option("--start-gw", type=int, default=None, help="First gameweek to simulate (default: first GW in season).")
 @click.option("--end-gw", type=int, default=None, help="Last gameweek to simulate.")
 @click.option("--output-dir", default=None, help="Output directory for strategy backtest results.")
+@click.option(
+    "--starting-squad",
+    default=None,
+    help="Fixed starting squad: path to squad YAML/JSON file, or comma-separated player IDs.",
+)
 @click.argument("extra_seasons", nargs=-1, type=int)
 def strategy_backtest(
     seasons: tuple[int, ...],
@@ -222,6 +227,7 @@ def strategy_backtest(
     start_gw: int | None,
     end_gw: int | None,
     output_dir: str | None,
+    starting_squad: str | None,
     extra_seasons: tuple[int, ...],
 ):
     """Simulate season strategy: build GW1 squad, then re-solve weekly."""
@@ -237,6 +243,25 @@ def strategy_backtest(
     if not season_list:
         raise click.ClickException("No seasons provided. Use --seasons or set understat.seasons in config.yaml.")
 
+    # Parse starting squad if provided
+    parsed_squad: list[int] | None = None
+    if starting_squad is not None:
+        from pathlib import Path as _Path
+        squad_path = _Path(starting_squad)
+        if squad_path.is_file():
+            if squad_path.suffix in (".yaml", ".yml"):
+                import yaml
+                with open(squad_path) as f:
+                    squad_data = yaml.safe_load(f)
+                parsed_squad = [int(p["element_id"]) for p in squad_data["players"]]
+            else:
+                import json
+                with open(squad_path) as f:
+                    parsed_squad = [int(pid) for pid in json.load(f)]
+        else:
+            parsed_squad = [int(pid.strip()) for pid in starting_squad.split(",")]
+        click.echo(f"Using fixed starting squad: {len(parsed_squad)} players")
+
     click.echo("Running strategy backtest...")
     outputs = run_strategy_backtest(
         seasons=season_list,
@@ -247,6 +272,7 @@ def strategy_backtest(
         end_gw=end_gw,
         output_dir=output_dir,
         config=cfg,
+        starting_squad=parsed_squad,
     )
 
     click.echo(f"Strategy backtest results saved to: {outputs.output_dir}")

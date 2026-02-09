@@ -140,7 +140,7 @@ def _normalize_players(players: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"players.csv missing required columns: {sorted(missing)}")
 
-    cols = ["element_id", "team", "element_type", "web_name", "chance_of_playing", "now_cost"]
+    cols = ["element_id", "team", "element_type", "web_name", "chance_of_playing", "now_cost", "points_per_game"]
     cols = [c for c in cols if c in df.columns]
     return df[cols].copy()
 

@@ -13,12 +13,13 @@ from tqdm import tqdm
 logger = logging.getLogger(__name__)
 
 # Fixture difficulty multiplier: easier fixtures → higher xP
+# Tuned to reduce over-optimism (prev: 1.20, 1.10, 1.00, 0.85, 0.70)
 DIFFICULTY_MULTIPLIER = {
-    1: 1.20,  # Very easy
-    2: 1.10,  # Easy
+    1: 1.10,  # Very easy (reduced from 1.20)
+    2: 1.05,  # Easy (reduced from 1.10)
     3: 1.00,  # Medium
-    4: 0.85,  # Hard
-    5: 0.70,  # Very hard
+    4: 0.90,  # Hard (reduced discount from 0.85)
+    5: 0.80,  # Very hard (reduced discount from 0.70)
 }
 
 
@@ -43,14 +44,16 @@ class BasePredictor(ABC):
 class HeuristicPredictor(BasePredictor):
     """Simple heuristic: weighted average of recent points, adjusted for fixtures and availability."""
 
-    def __init__(self, lookback: int = 5, player_history_fn=None):
+    def __init__(self, lookback: int = 3, player_history_fn=None):  # Reduced from 5 to 3
         self.lookback = lookback
         self._get_history = player_history_fn
 
-    def _player_base_xp(self, history_df: pd.DataFrame) -> float:
+    def _player_base_xp(self, history_df: pd.DataFrame, ppg: float | None = None) -> float:
         """Weighted average of last N gameweek points (more recent = heavier)."""
         if history_df.empty:
-            return 2.0  # Default for players with no history
+            if ppg is not None and ppg > 0:
+                return ppg
+            return 2.0  # Default for players with no history and no PPG
 
         recent = history_df.sort_values("round", ascending=False).head(self.lookback)
         points = recent["total_points"].values
@@ -122,7 +125,8 @@ class HeuristicPredictor(BasePredictor):
             # Get base xP from historical performance
             if self._get_history:
                 hist = self._get_history(pid)
-                base_xp = self._player_base_xp(hist)
+                ppg_val = float(player.get("points_per_game", 0) or 0)
+                base_xp = self._player_base_xp(hist, ppg=ppg_val if ppg_val > 0 else None)
                 if not hist.empty:
                     n_history_used += 1
             else:
@@ -138,10 +142,11 @@ class HeuristicPredictor(BasePredictor):
                     xp = 0.0
                     n_blanks += 1
                 else:
-                    xp = 0.0
-                    for diff in diffs:
-                        multiplier = DIFFICULTY_MULTIPLIER.get(diff, 1.0)
-                        xp += base_xp * multiplier * cop
+                    # Average multipliers for DGW instead of summing xP
+                    avg_multiplier = sum(DIFFICULTY_MULTIPLIER.get(d, 1.0) for d in diffs) / len(diffs)
+                    xp = base_xp * avg_multiplier * cop
+                    # Cap at realistic max per gameweek
+                    xp = min(xp, 15.0)
 
                 rows.append({
                     "element_id": pid,

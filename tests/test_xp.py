@@ -89,7 +89,7 @@ def test_heuristic_injury_discount():
 
 
 def test_heuristic_double_gameweek():
-    """Two fixtures in a gameweek should sum xP for both."""
+    """Two fixtures in a gameweek should average multipliers, not sum xP."""
     predictor = HeuristicPredictor()
     players_df = _make_player_df()
 
@@ -98,7 +98,7 @@ def test_heuristic_double_gameweek():
             "event": 10,
             "team_h": 1,
             "team_a": 2,
-            "team_h_difficulty": 2,  # 1.10
+            "team_h_difficulty": 2,  # 1.05
             "team_a_difficulty": 3,
         },
         {
@@ -106,12 +106,13 @@ def test_heuristic_double_gameweek():
             "team_h": 3,
             "team_a": 1,
             "team_h_difficulty": 3,
-            "team_a_difficulty": 4,  # 0.85
+            "team_a_difficulty": 4,  # 0.90
         },
     ])
 
     result = predictor.predict(players_df, fixtures_df, gameweek=10, horizon=1)
     xp = result.iloc[0]["xp"]
 
-    # base_xp = 5.0, sum of multipliers = 1.10 + 0.85 = 1.95
-    assert xp == round(5.0 * (DIFFICULTY_MULTIPLIER[2] + DIFFICULTY_MULTIPLIER[4]), 2)
+    # base_xp = 5.0, avg multiplier = (1.05 + 0.90) / 2 = 0.975
+    avg_mult = (DIFFICULTY_MULTIPLIER[2] + DIFFICULTY_MULTIPLIER[4]) / 2
+    assert xp == round(5.0 * avg_mult, 2)
